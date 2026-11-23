@@ -136,7 +136,7 @@ def _get_spike_times_single_nwb(session_id: str, unit_ids: str | Iterable[str], 
     unit_ids = tuple(unit_ids)
     logging.debug(f"Fetching spike times for {len(unit_ids)} units from session {session_id}")
     units = (
-        dr_datacube.get_lf(
+        datacube_utils.get_lf(
             "units", session_id=session_id, nwb=True,
         )
         .filter(pl.col("unit_id").is_in(unit_ids))
@@ -262,7 +262,7 @@ def get_per_trial_spike_times(
     if session_id is None and unit_ids is None:
         raise ValueError("Must specify session_id or unit_ids")
     elif unit_ids is None:
-        units_df = dr_datacube.get_lf('unit_metrics', session_id=session_id, nwb=not dr_datacube.config.use_cache).select(units_df_cols).collect()
+        units_df = datacube_utils.get_lf('unit_metrics', session_id=session_id, nwb=not dr_datacube.config.use_cache).select(units_df_cols).collect()
         unit_ids = units_df['unit_id']
     else:
         if isinstance(unit_ids, str):
@@ -271,10 +271,10 @@ def get_per_trial_spike_times(
             unit_ids = tuple(unit_ids)
         if not tuple(unit_ids):
             raise ValueError('unit_ids must be None or a non-empty iterable')
-        units_df = dr_datacube.get_lf('unit_metrics', nwb=False).select(units_df_cols).filter(pl.col('unit_id').is_in(unit_ids)).collect()
+        units_df = datacube_utils.get_lf('unit_metrics', nwb=False).select(units_df_cols).filter(pl.col('unit_id').is_in(unit_ids)).collect()
 
     if isinstance(trials_frame, str):
-        trials_df = dr_datacube.get_lf(trials_frame, nwb=False)
+        trials_df = datacube_utils.get_lf(trials_frame, nwb=False)
     else:
         trials_df = trials_frame
     trials_df = (
@@ -484,7 +484,7 @@ def process_conditions_by_area(
 
     # get spike times for all units in area that pass filters for unit and session metrics
     select_units = (
-        dr_datacube.get_lf('unit_metrics', nwb=False)
+        datacube_utils.get_lf('unit_metrics', nwb=False)
         .filter(conditions[0].units_filter)
         .join(
             other=datacube_utils.get_session_table().lazy().filter(conditions[0].session_table_filter),
@@ -496,7 +496,7 @@ def process_conditions_by_area(
     unit_id_to_spike_times: dict[str, npt.NDArray[np.float64]] = get_spike_times(select_units['unit_id'])
     if not unit_id_to_spike_times:
         raise ValueError(f"No unit spike times returned for {conditions[0].area}: check units and session table filter expressions")
-    trials = dr_datacube.get_lf('trials', nwb=False)
+    trials = datacube_utils.get_lf('trials', nwb=False)
     for condition in conditions:
         # get psth for each unit in area, for trials that match the parameters of this condition
         unit_responses = []

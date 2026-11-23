@@ -1316,7 +1316,7 @@ def exclude_structures_from_df(df, exclude_redundant_structures=True, exclude_ge
 
     return df
 
-def get_consolidated_s3_path(datacube_version='289'):
+def get_consolidated_s3_path(datacube_version='301'):
     return f"s3://aind-scratch-data/dynamic-routing/cache/nwb_components/v0.0.{datacube_version}/consolidated/"
 
 def load_single_session_decoder_accuracy(results_path, sel_session, combine_multi_probe_rec=True, use_linear_shift=True):
@@ -1609,7 +1609,7 @@ def load_session_wise_decoder_accuracy(
         results_path, session_list, session_table,
         combine_multi_probe_rec=True, keep_original_structure=False,
         exclude_redundant_structures=True, exclude_general_structures=True,
-        is_all_trials=False, use_linear_shift=True, datacube_version='289'):
+        is_all_trials=False, use_linear_shift=True, datacube_version='301'):
     """Load decoder accuracy with session-level metadata.
 
     Loads decoder results for multiple sessions and enriches them with behavioral
@@ -1857,7 +1857,7 @@ def load_session_wise_decoder_accuracy(
 
 
 def load_single_session_decoder_confidence(results_path, sel_session, combine_multi_probe_rec=True, 
-                                           predict_proba_alias='predict_proba', datacube_version='289'):
+                                           predict_proba_alias='predict_proba', datacube_version='301'):
     """Load decoder confidence (predicted probabilities) for a single session.
 
     Loads trial-by-trial decoder predictions and enriches them with trial metadata
@@ -1998,7 +1998,7 @@ def load_single_session_decoder_confidence(results_path, sel_session, combine_mu
 
 def load_single_session_decoder_confidence_spont_epoch(results_path, sel_session, combine_multi_probe_rec=True, 
                                                        predict_proba_alias='predict_proba_spont',
-                                                       datacube_version='289'):
+                                                       datacube_version='301'):
     """Load decoder predictions for spontaneous (non-task) epochs in a single session.
 
     Applies trained decoders to spontaneous activity epochs to assess whether context
@@ -2151,7 +2151,7 @@ def load_single_session_decoder_confidence_spont_epoch(results_path, sel_session
 def load_session_wise_decoder_confidence(
         results_path, session_list, combine_multi_probe_rec=True,
         exclude_redundant_structures=True, exclude_general_structures=True,
-        predict_proba_alias='predict_proba', datacube_version='289'):
+        predict_proba_alias='predict_proba', datacube_version='301'):
     """Load decoder confidence across multiple sessions with trial-level predictions.
 
     Aggregates trial-by-trial decoder predictions across sessions, averaging over
@@ -2324,7 +2324,7 @@ def load_session_wise_decoder_confidence(
 def load_session_wise_decoder_confidence_spont_epoch(
         results_path, session_list, combine_multi_probe_rec=True,
         exclude_redundant_structures=True, exclude_general_structures=True,
-        predict_proba_alias='predict_proba_spont', datacube_version='289'):
+        predict_proba_alias='predict_proba_spont', datacube_version='301'):
     """Load decoder predictions for spontaneous epochs across multiple sessions.
 
     Aggregates decoder predictions during spontaneous (non-task) periods across
@@ -2569,7 +2569,7 @@ def load_decoder_coefs(results_path, session_list, combine_multi_probe_rec=True,
 
     return decoder_coefs_df
 
-def get_average_session_structure_ccf_coords(results_session_df,all_units_table_path=None,datacube_version='289'):
+def get_average_session_structure_ccf_coords(results_session_df,all_units_table_path=None,datacube_version='301'):
     """Calculate average CCF coordinates for each session-structure combination.
 
     Computes the mean Allen Institute Common Coordinate Framework (CCF) coordinates
@@ -2585,7 +2585,7 @@ def get_average_session_structure_ccf_coords(results_session_df,all_units_table_
     all_units_table_path : str, optional
         Path to consolidated units table parquet file containing CCF coordinates.
         If None, uses default path:
-        's3://aind-scratch-data/dynamic-routing/cache/nwb_components/v0.0.289/consolidated/units.parquet'
+        's3://aind-scratch-data/dynamic-routing/cache/nwb_components/v0.0.301/consolidated/units.parquet'
 
     Returns
     -------
@@ -2619,7 +2619,7 @@ def get_average_session_structure_ccf_coords(results_session_df,all_units_table_
     >>> plt.scatter(merged['ccf_ap'], merged['mean_diff'])
     """
 
-    consolidated_s3_path=get_consolidated_s3_path(datacube_version='289')
+    consolidated_s3_path=get_consolidated_s3_path(datacube_version='301')
 
     if type(results_session_df) == pd.DataFrame or type(results_session_df) == pl.DataFrame:
         if type(results_session_df) == pl.DataFrame:
@@ -2699,8 +2699,8 @@ def get_context_switch_table(predict_proba_pd, session_list, sel_unit_subsample_
     else:
         get_trials_rel_to_switch=list(trials_rel_to_switch)
 
-    all_performance=pl.scan_parquet('s3://aind-scratch-data/dynamic-routing/cache/nwb_components/v0.0.289/consolidated/performance.parquet').collect().to_pandas()
-    all_trials=pl.scan_parquet('s3://aind-scratch-data/dynamic-routing/cache/nwb_components/v0.0.289/consolidated/trials.parquet').collect().to_pandas()
+    all_performance=pl.scan_parquet('s3://aind-scratch-data/dynamic-routing/cache/nwb_components/v0.0.301/consolidated/performance.parquet').collect().to_pandas()
+    all_trials=pl.scan_parquet('s3://aind-scratch-data/dynamic-routing/cache/nwb_components/v0.0.301/consolidated/trials.parquet').collect().to_pandas()
 
     if sel_unit_subsample_size is None:
         #get the first unique unit_subsample_size
@@ -2955,7 +2955,7 @@ def decode_context_with_linear_shift(
     if params.filter_units_by_metrics is False:
         if params.structure=="all":
             combinations_df = (
-                dr_datacube.get_lf('unit_metrics', nwb=False)
+                datacube_utils.get_lf('unit_metrics', nwb=False)
                 .drop_nulls('structure')
                 .filter(
                     pl.col('session_id').is_in(session_ids),
@@ -2974,7 +2974,7 @@ def decode_context_with_linear_shift(
             )
         else:
             combinations_df = (
-                dr_datacube.get_lf('unit_metrics', nwb=False)
+                datacube_utils.get_lf('unit_metrics', nwb=False)
                 .drop_nulls('structure')
                 .filter(
                     pl.col('session_id').is_in(session_ids),
@@ -3006,7 +3006,7 @@ def decode_context_with_linear_shift(
             metrics_table=(
                 pl.scan_parquet(metrics_table_path)
                 .join(
-                    dr_datacube.get_lf('unit_metrics', nwb=False),
+                    datacube_utils.get_lf('unit_metrics', nwb=False),
                     on='unit_id'
                     )
             )
@@ -3114,7 +3114,7 @@ def wrap_decoder_helper(
     results = []
 
     all_trials = (
-        dr_datacube.get_lf('trials', nwb=False)
+        datacube_utils.get_lf('trials', nwb=False)
         .filter(
             pl.col('session_id') == session_id,
         ).with_columns( #make new columns for is_response_or_reward and response_or_reward_time
@@ -3129,7 +3129,7 @@ def wrap_decoder_helper(
     )
 
     sel_train_indices_np = (
-        dr_datacube.get_lf('trials', nwb=False)
+        datacube_utils.get_lf('trials', nwb=False)
         .filter(
             pl.col('session_id') == session_id,
         ).filter(
@@ -3145,7 +3145,7 @@ def wrap_decoder_helper(
         When structure == 'all', every unit's structure label is replaced with 'all'
         (matching how the combinations table was built), otherwise the
         `structure == 'all'` filter would match zero units."""
-        lf = dr_datacube.get_lf('unit_metrics', nwb=False).pipe(group_structures)
+        lf = datacube_utils.get_lf('unit_metrics', nwb=False).pipe(group_structures)
         if structure == 'all':
             lf = lf.with_columns(pl.lit('all').alias('structure'))
         return (
@@ -3253,7 +3253,7 @@ def wrap_decoder_helper(
             metrics_table=(
                 pl.scan_parquet(metrics_table_path)
                 .join(
-                    dr_datacube.get_lf('unit_metrics', nwb=False),
+                    datacube_utils.get_lf('unit_metrics', nwb=False),
                     on='unit_id'
                     )
             )

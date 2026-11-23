@@ -221,16 +221,16 @@ def get_session_data(
     )
     if nwb_path is None:
         raise FileNotFoundError(f"No NWB file found for session {session}")
-    performance = dr_datacube.get_lf('performance', session_id=session, nwb=False).collect().to_pandas()
+    performance = datacube_utils.get_lf('performance', session_id=session, nwb=False).collect().to_pandas()
     dprimes = performance.cross_modality_dprime.values
     behavior_info = {
         'session_id': session,
-        'trials': dr_datacube.get_lf('trials', session_id=session, nwb=False).collect().to_pandas(),
+        'trials': datacube_utils.get_lf('trials', session_id=session, nwb=False).collect().to_pandas(),
         'dprime': dprimes,
-        'epoch_info': dr_datacube.get_lf('epochs', session_id=session, nwb=False).collect().to_pandas(),
+        'epoch_info': datacube_utils.get_lf('epochs', session_id=session, nwb=False).collect().to_pandas(),
     }
     units = (
-        dr_datacube.get_lf('units', session_id=session, nwb=not dr_datacube.config.use_cache)
+        datacube_utils.get_lf('units', session_id=session, nwb=not dr_datacube.config.use_cache)
         .drop('waveform_mean', 'waveform_std', 'spike_amplitudes', strict=False)
     )
     if not lazy:
@@ -636,7 +636,7 @@ def pupil(kernel_name, session, fit, behavior_info):
 
 
     df = process_pupil_data(
-        dr_datacube.get_lf(
+        datacube_utils.get_lf(
             '/processing/behavior/eye_tracking', session_id=session, nwb=True
         ).collect().to_pandas(),
         behavior_info,
@@ -649,7 +649,7 @@ def pupil(kernel_name, session, fit, behavior_info):
 
 
 def running(kernel_name, session, fit, behavior_info):
-    timeseries = dr_datacube.get_lf(
+    timeseries = datacube_utils.get_lf(
         '/processing/behavior/running_speed', session_id=session, nwb=True
     ).collect().to_pandas()
     this_kernel = bin_timeseries(
@@ -664,7 +664,7 @@ def running(kernel_name, session, fit, behavior_info):
 
 
 def licks(kernel_name, session, fit, behavior_info):
-    timeseries = dr_datacube.get_lf(
+    timeseries = datacube_utils.get_lf(
         '/processing/behavior/licks', session_id=session, nwb=True
     ).collect().to_pandas()
     lick_times = timeseries['timestamps'].values
@@ -703,7 +703,7 @@ def facial_features(kernel_name, session, fit, behavior_info):
     lp_part_name = map_names[kernel_name]
     try:
         df = (
-            dr_datacube.get_lf('/processing/behavior/lp_side_camera', nwb=True, session_id=session)
+            datacube_utils.get_lf('/processing/behavior/lp_side_camera', nwb=True, session_id=session)
             .select("timestamps", pl.selectors.contains(lp_part_name))
             .drop(pl.selectors.contains('pca_error'))
             .collect().to_pandas()

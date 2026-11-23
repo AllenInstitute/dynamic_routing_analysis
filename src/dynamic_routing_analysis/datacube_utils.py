@@ -43,6 +43,33 @@ def is_datacube_available() -> bool:
 
 
 # data access ------------------------------------------------------- #
+def get_lf(
+    name: str,
+    session_id: str | None = None,
+    nwb: bool | None = None,
+    session_type: dr_datacube.sessions.SessionType | Iterable[dr_datacube.sessions.SessionType] | None = None,
+    with_behavior_filter: bool = False,
+    only_in_data_asset: bool = False,
+    **scan_args,
+) -> pl.LazyFrame:
+    """Wrapper around `dr_datacube.get_lf` that returns ALL sessions by default.
+
+    `dr_datacube.get_lf` defaults to `session_type="brainwide"`, `with_behavior_filter=True`
+    and `only_in_data_asset=True` (restricts to the published GitHub session catalog),
+    which silently drops naive, Templeton, poor-behavior and newly added sessions. Here
+    those filters are off unless explicitly requested: select sessions downstream instead.
+    """
+    return dr_datacube.get_lf(
+        name,
+        session_id=session_id,
+        nwb=nwb,
+        session_type=session_type,
+        with_behavior_filter=with_behavior_filter,
+        only_in_data_asset=only_in_data_asset,
+        **scan_args,
+    )
+
+
 @functools.cache
 def get_session_table() -> pl.DataFrame:
     return pl.read_parquet(
@@ -80,14 +107,14 @@ def get_df(
     version: str | None = None,
 ) -> pl.DataFrame | pl.LazyFrame:
     if version is None:
-        lf = dr_datacube.get_lf(
+        lf = get_lf(
             component, session_id=session_id, nwb=nwb
         )
     else:
         with dr_datacube.config.override(
             version=_normalize_datacube_version(version), use_cache=True
         ):
-            lf = dr_datacube.get_lf(
+            lf = get_lf(
                 component, session_id=session_id, nwb=nwb
             )
     if lazy:

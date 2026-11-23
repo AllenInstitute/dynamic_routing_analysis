@@ -1,6 +1,5 @@
 import os
 
-import dr_datacube
 import matplotlib.pyplot as plt
 import npc_lims
 import numpy as np
@@ -9,6 +8,8 @@ import scipy.stats as st
 import xarray as xr
 from sklearn.metrics import roc_auc_score
 from statsmodels.stats.multitest import fdrcorrection
+
+import dynamic_routing_analysis.datacube_utils as datacube_utils
 
 #functions for making 3d trial-aligned tensor
 
@@ -1235,7 +1236,7 @@ def get_all_performance() -> dict[str, pd.DataFrame]:
         session_id: df.to_pandas()
         for (session_id,), df
         in (
-            dr_datacube.get_lf('performance', nwb=False)
+            datacube_utils.get_lf('performance', nwb=False)
             .collect()
             .partition_by('session_id', as_dict=True)
             .items()
