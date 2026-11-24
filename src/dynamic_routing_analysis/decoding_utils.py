@@ -2880,6 +2880,9 @@ def group_structures(frame: polars._typing.FrameType, keep_originals=True) -> po
         "ECT5": 'ECT',
         "ECT6a": 'ECT',
         "ECT4": 'ECT',
+        #combine GPi and SNr, similar function
+        "GPi": "GPi-SNr",
+        "SNr": "GPi-SNr",
         # NOTE: context module contains structures in the top 30% of decoding accuracy 
         # (using 10 units, strict activity_drift<=0.1, min 3 mice)
         'SCm': 'context_module',
