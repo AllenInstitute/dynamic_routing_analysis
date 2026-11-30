@@ -2855,6 +2855,81 @@ def exclude_instruction_trials(input, is_instruction_trial):
     adjusted_input[is_instruction_trial] = np.nan
     return adjusted_input
 
+#build table with decoder confidence for each trial
+def generate_trials_table_with_decoder_confidence(
+        predict_proba_pd,
+        session_list,
+        all_trials,
+        all_performance,
+        sel_unit_subsample_size,
+        sel_bin_center,
+        sel_time_aligned_to='stim_start_time', 
+        normalize_by_block=False
+    ):
+
+    all_structures=[]
+
+    # #for each unique session
+    for ss,session_id in enumerate(session_list):
+
+        session_confidence=predict_proba_pd.query(
+            'session_id==@session_id and unit_subsample_size==@sel_unit_subsample_size and \
+             bin_center==@sel_bin_center and time_aligned_to==@sel_time_aligned_to')
+        session_structures=session_confidence['structure'].unique()
+
+        if len(session_confidence)==0:
+            print(f'session_id {session_id} has no predict_proba data, skipping...')
+            continue
+
+        session_labels=session_confidence['labels'].values[0] if 'labels' in session_confidence.columns else None
+
+        #load trials table & performance table
+        trials=all_trials.query('session_id==@session_id')
+        performance=all_performance.query('session_id==@session_id')
+
+        if len(session_confidence['predict_proba'].iloc[0])!=len(trials):
+            print(f'session_id {session_id} has different number of trials than predict_proba table, skipping...')
+            continue
+
+        #### How to normalize response rate by block/session?? ###
+
+        for block_index in trials['block_index'].unique():
+            block_performance=performance.query('block_index==@block_index')
+            trials.loc[trials['block_index']==block_index,'block_dprime']=block_performance['cross_modality_dprime'].values[0]
+
+
+        trials['session_dprime']=performance['cross_modality_dprime'].mean()
+        trials['session_id']=session_id
+        trials['labels']=session_labels
+
+        for structure in session_structures:
+            # ss=session_structures[0]
+            structure_confidence=session_confidence.query('structure==@structure')
+            if len(structure_confidence)==0:
+                continue
+            structure_predict_proba=structure_confidence['predict_proba'].values[0]
+
+            if normalize_by_block:
+                block_normalized_predict_proba=np.full(len(trials), np.nan)
+                for block_index in trials['block_index'].unique():
+                    block_trial_idx=trials.query('block_index==@block_index')['trial_index'].values
+                    block_normalized_predict_proba[block_trial_idx]=structure_predict_proba[block_trial_idx]-np.nanmean(structure_predict_proba[block_trial_idx])
+
+                # trials[structure+'_predict_proba']=structure_predict_proba
+                trials[structure+'_predict_proba']=block_normalized_predict_proba
+            else:
+                trials[structure+'_predict_proba']=structure_predict_proba
+
+            if structure not in all_structures:
+                all_structures.append(structure)
+
+        if ss==0:
+            all_trials_with_decoder_confidence=trials
+        else:
+            all_trials_with_decoder_confidence=pd.concat([all_trials_with_decoder_confidence,trials],axis=0,ignore_index=True)
+
+    return all_trials_with_decoder_confidence
+
 
 
 def group_structures(frame: polars._typing.FrameType, keep_originals=True) -> polars._typing.FrameType:
