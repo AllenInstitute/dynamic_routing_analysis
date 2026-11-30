@@ -1625,9 +1625,8 @@ def load_session_wise_decoder_accuracy(
     session_table : polars.DataFrame or polars.LazyFrame
         DataFrame containing session-level metadata. Must include columns:
         - session_id
-        - n_passing_blocks
-        - cross_modality_dprime_vis_blocks
-        - cross_modality_dprime_aud_blocks
+        - n_good_blocks
+        - cross_modality_dprime
     combine_multi_probe_rec : bool, default=True
         If True, combine results from multiple probe insertions recording the same
         structure. If False, keep results from each probe separate.
@@ -1653,9 +1652,8 @@ def load_session_wise_decoder_accuracy(
         - balanced_accuracy_test : Decoder accuracy on held out test data across shifts
         - shift_idx : List of shift indices
         - total_n_units : Total number of units recorded in this structure
-        - n_passing_blocks : Number of behavioral blocks meeting quality criteria (cross modal dprime>=1)
-        - cross_modality_dprime_vis_blocks : Visual context discrimination (list)
-        - cross_modality_dprime_aud_blocks : Auditory context discrimination (list)
+        - n_good_blocks : Number of behavioral blocks meeting quality criteria (cross modal dprime>=1)
+        - cross_modality_dprime : Cross-modal discrimination (list)
 
         Sorted by session_id, structure, and unit_subsample_size.
 
@@ -1747,22 +1745,19 @@ def load_session_wise_decoder_accuracy(
                     pl.col('session_id').is_in(session_list)
                 ).select(
                     'session_id',
-                    'n_passing_blocks',
-                    'cross_modality_dprime_vis_blocks',
-                    'cross_modality_dprime_aud_blocks',
+                    'n_good_blocks',
+                    'cross_modality_dprime',
                 ).lazy(),
                 on='session_id',
                 how='left',
             )
             # get the means for each recording over repeats:
-            .group_by(grouping_cols | {'shift_idx', 'n_passing_blocks', 'cross_modality_dprime_vis_blocks',
-                                    'cross_modality_dprime_aud_blocks', 'total_n_units'}, maintain_order=True)
+            .group_by(grouping_cols | {'shift_idx', 'n_good_blocks', 'cross_modality_dprime', 'total_n_units'}, maintain_order=True)
             .agg(
                 pl.col('balanced_accuracy_test').mean(), # over repeats
             )
             # get the aligned result and median over shifts:
-            .group_by(grouping_cols - {'electrode_group_names'} | {'n_passing_blocks', 'cross_modality_dprime_vis_blocks',
-                                                                'cross_modality_dprime_aud_blocks', 'total_n_units'})
+            .group_by(grouping_cols - {'electrode_group_names'} | {'n_good_blocks', 'cross_modality_dprime', 'total_n_units'})
             .agg(
                 pl.col('balanced_accuracy_test').filter(pl.col('shift_idx') == 0).first().alias('mean_true'),
                 pl.col('balanced_accuracy_test').filter(pl.col('shift_idx') != 0).median().alias('median_null'),
@@ -1824,22 +1819,19 @@ def load_session_wise_decoder_accuracy(
                     pl.col('session_id').is_in(session_list)
                 ).select(
                     'session_id',
-                    'n_passing_blocks',
-                    'cross_modality_dprime_vis_blocks',
-                    'cross_modality_dprime_aud_blocks',
+                    'n_good_blocks',
+                    'cross_modality_dprime',
                 ).lazy(),
                 on='session_id',
                 how='left',
             )
             # get the means for each recording over repeats:
-            .group_by(grouping_cols | {'shift_idx', 'n_passing_blocks', 'cross_modality_dprime_vis_blocks',
-                                    'cross_modality_dprime_aud_blocks', 'total_n_units'}, maintain_order=True)
+            .group_by(grouping_cols | {'shift_idx', 'n_good_blocks', 'cross_modality_dprime', 'total_n_units'}, maintain_order=True)
             .agg(
                 pl.col('balanced_accuracy_test').mean(), # over repeats
             )
             # get the aligned result and median over shifts:
-            .group_by(grouping_cols - {'electrode_group_names'} | {'n_passing_blocks', 'cross_modality_dprime_vis_blocks',
-                                                                'cross_modality_dprime_aud_blocks', 'total_n_units'})
+            .group_by(grouping_cols - {'electrode_group_names'} | {'n_good_blocks', 'cross_modality_dprime', 'total_n_units'})
             .agg(
                 pl.col('balanced_accuracy_test').first().alias('mean_true'),
             )
