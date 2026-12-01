@@ -1316,6 +1316,26 @@ def exclude_structures_from_df(df, exclude_redundant_structures=True, exclude_ge
 
     return df
 
+def get_structure_exclusion_expr(exclude_redundant_structures=True, exclude_general_structures=True):
+    """Polars expression equivalent of exclude_structures_from_df, for use in lazy queries.
+
+    Returns a boolean expression that is True for rows whose 'structure' should be kept.
+    """
+    redundant_structures =['SCop', 'SCsg', 'SCzo', 'SCig', 'SCiw', 'SCdg', 'SCdw', 'ECT1', 'ECT2/3', 'ECT4', 'ECT5', 'ECT6a', 'ECT6b']
+    general_structures =['CTXsp', 'STR', 'PAL', 'TH', 'HY', 'MB', 'P', 'MY', 'CB', 'VL', 'V3', 'V4', 'SEZ',
+                         'fiber tracts', 'scwm', 'root', 'lot', 'aco','ccb', 'out of brain', 'undefined']
+    expr = pl.lit(True)
+    if exclude_redundant_structures:
+        expr = expr & ~pl.col('structure').is_in(redundant_structures)
+    if exclude_general_structures:
+        expr = (
+            expr
+            & ~pl.col('structure').is_in(general_structures)
+            #also remove any structure beginning with lowercase letter - indicating fiber tracts or out of brain
+            & ~(pl.col('structure').str.contains(r'^[a-z]') & pl.col('structure').ne('context_module'))
+        )
+    return expr
+
 def get_consolidated_s3_path(datacube_version='301'):
     return f"s3://aind-scratch-data/dynamic-routing/cache/nwb_components/v0.0.{datacube_version}/consolidated/"
 
@@ -2143,7 +2163,8 @@ def load_single_session_decoder_confidence_spont_epoch(results_path, sel_session
 def load_session_wise_decoder_confidence(
         results_path, session_list, combine_multi_probe_rec=True,
         exclude_redundant_structures=True, exclude_general_structures=True,
-        predict_proba_alias='predict_proba', datacube_version='301'):
+        predict_proba_alias='predict_proba', datacube_version='301',
+        session_chunk_size=30):
     """Load decoder confidence across multiple sessions with trial-level predictions.
 
     Aggregates trial-by-trial decoder predictions across sessions, averaging over
@@ -2165,6 +2186,9 @@ def load_session_wise_decoder_confidence(
         If True, exclude general anatomical regions and non-neural tissue.
     predict_proba_alias : str, default='predict_proba'
         Column name for predicted probabilities.
+    session_chunk_size : int or None, default=10
+        Number of sessions to process per query. Smaller values lower peak memory
+        at the cost of more parquet scans. None processes all sessions at once.
 
     Returns
     -------
@@ -2212,102 +2236,100 @@ def load_session_wise_decoder_confidence(
     ... )
     """
 
-    col_names=pl.scan_parquet(results_path)
+    col_names = pl.scan_parquet(results_path).collect_schema().names()
     consolidated_s3_path = get_consolidated_s3_path(datacube_version=datacube_version)
 
-    grouping_cols = {
-        'session_id',
-        'structure',
-        'bin_center',
-        'bin_size',
-        'electrode_group_names',
-        'unit_subsample_size',
-        'unit_criteria',
-        'time_aligned_to',
-        'trial_index',
-    }
-
+    key_cols = ['session_id', 'structure', 'unit_subsample_size', 'bin_center', 'bin_size', 'time_aligned_to']
+    # per-group values, identical (or averaged) across repeats: one copy per group.
+    # 'labels' is a list per row - carrying it through the explode duplicates it n_trials times
+    meta_agg_expr = [pl.col('balanced_accuracy_test').mean()]
+    meta_cols = ['balanced_accuracy_test']
     if 'labels' in col_names:
-        grouping_cols.add('labels')
+        meta_agg_expr.append(pl.col('labels').first())
+        meta_cols.append('labels')
 
-    final_agg_cols = {
-        predict_proba_alias,
-        'trial_index',
-        'is_vis_rewarded',
-        'stim_name',
-        'is_response',
-        'trial_index_in_block',
-        'block_index',
-        'stim_start_time',
-    }
-
-    explode_cols={
-        predict_proba_alias,
-        'trial_index',
-    }
-
-    explode_agg_expr=(
-        pl.col('balanced_accuracy_test').mean(),
-        pl.col(predict_proba_alias).mean(),
-    )
-
+    value_cols = [predict_proba_alias]
     if 'decision_function' in col_names:
-        final_agg_cols.add('decision_function')
-        explode_cols.add('decision_function')
-        explode_agg_expr += (pl.col('decision_function').mean(),)
+        value_cols.append('decision_function')
+
+    trial_cols = ['is_vis_rewarded', 'stim_name', 'is_response', 'trial_index_in_block', 'block_index', 'stim_start_time']
 
     combine_multi_probe_expr = get_multi_probe_expr(combine_multi_probe_rec)
+    structure_expr = get_structure_exclusion_expr(exclude_redundant_structures, exclude_general_structures)
 
-    decoder_confidence_df = (
-        pl.scan_parquet(results_path,extra_columns='ignore')
-        .filter(
-            pl.col('session_id').is_in(session_list),
-        )
-        #make new column that indicates whether a row is the sole recording from a structure in a session
-        .with_columns(
-            pl.col('electrode_group_names').flatten().n_unique().eq(1).over({'session_id','structure'}).alias('is_sole_recording'),
-        )
-        #Grab only rows according to combine_multi_probe_rec toggle
-        #Grab only rows that have is_all_trials == True, only these have predict_proba
-        .filter(
-            combine_multi_probe_expr,
-            pl.col('is_all_trials'),
-        )
-        .with_columns(
-            pl.col('trial_indices').alias('trial_index')
-        )
-        .drop('shift_idx', 'is_all_trials', 'electrode_group_names', 'unit_criteria', 'is_sole_recording')
-        .explode(explode_cols)
-        .group_by(grouping_cols - {'electrode_group_names', 'unit_criteria'})
-        .agg(explode_agg_expr)
-        .join(
-            other=(
-                pl.scan_parquet(consolidated_s3_path + 'trials.parquet')
-                .with_columns(
-                    pl.col('session_id').str.split('_').list.slice(0, 2).list.join('_'),
-                    #iti column?
-                )
-                .select(
-                    'session_id', 'trial_index', 'is_vis_rewarded', 'stim_name', 'is_response',
-                    'trial_index_in_block', 'block_index', 'stim_start_time')
-            ),
-            on=['session_id','trial_index'],
-            how='inner',
-        )
-        .group_by(grouping_cols - {'electrode_group_names', 'unit_criteria', 'trial_index'})
-        .agg(
-            pl.col('balanced_accuracy_test').first(),
-            pl.col(final_agg_cols).sort_by('trial_index'),
+    session_list = list(session_list)
+    if not session_list:
+        raise ValueError("session_list is empty")
 
+    # trials table is small - load once for all requested sessions
+    trials_df = (
+        pl.scan_parquet(consolidated_s3_path + 'trials.parquet')
+        .with_columns(
+            pl.col('session_id').str.split('_').list.slice(0, 2).list.join('_'),
         )
-        .sort('session_id','structure', 'unit_subsample_size', 'bin_center')
-        .collect(engine='streaming')
+        .filter(pl.col('session_id').is_in(session_list))
+        .select('session_id', 'trial_index', *trial_cols)
+        .collect()
     )
 
-    decoder_confidence_df = exclude_structures_from_df(
-        decoder_confidence_df,
-        exclude_redundant_structures=exclude_redundant_structures,
-        exclude_general_structures=exclude_general_structures
+    def _load_chunk(sessions):
+        base = (
+            pl.scan_parquet(results_path, extra_columns='ignore')
+            .filter(
+                pl.col('session_id').is_in(sessions),
+                structure_expr,
+            )
+            #make new column that indicates whether a row is the sole recording from a structure in a session
+            .with_columns(
+                pl.col('electrode_group_names').flatten().n_unique().eq(1).over('session_id', 'structure').alias('is_sole_recording'),
+            )
+            #Grab only rows according to combine_multi_probe_rec toggle
+            #Grab only rows that have is_all_trials == True, only these have predict_proba
+            .filter(
+                combine_multi_probe_expr,
+                pl.col('is_all_trials'),
+            )
+        )
+
+        meta_df = (
+            base
+            .select(*key_cols, *meta_cols)
+            .group_by(key_cols)
+            .agg(meta_agg_expr)
+            .collect(engine='streaming')
+        )
+
+        values_df = (
+            base
+            .select(*key_cols, *value_cols, pl.col('trial_indices').alias('trial_index'))
+            .explode(*value_cols, 'trial_index')
+            #average across repeats
+            .group_by(*key_cols, 'trial_index')
+            .agg(pl.col(value_cols).mean())
+            .join(
+                trials_df.lazy(),
+                on=['session_id', 'trial_index'],
+                how='inner',
+            )
+            #re-aggregate to one list per group
+            .group_by(key_cols)
+            .agg(pl.col(*value_cols, 'trial_index', *trial_cols).sort_by('trial_index'))
+            .collect(engine='streaming')
+        )
+
+        return values_df.join(meta_df, on=key_cols, how='left', nulls_equal=True)
+
+    if not session_chunk_size:
+        session_chunk_size = len(session_list)
+    chunks = [
+        _load_chunk(session_list[i:i + session_chunk_size])
+        for i in range(0, len(session_list), session_chunk_size)
+    ]
+
+    decoder_confidence_df = (
+        pl.concat(chunks, how='vertical_relaxed')
+        .select(*key_cols, *meta_cols, *value_cols, 'trial_index', *trial_cols)
+        .sort('session_id', 'structure', 'unit_subsample_size', 'bin_center')
     )
 
     return decoder_confidence_df
@@ -2316,7 +2338,8 @@ def load_session_wise_decoder_confidence(
 def load_session_wise_decoder_confidence_spont_epoch(
         results_path, session_list, combine_multi_probe_rec=True,
         exclude_redundant_structures=True, exclude_general_structures=True,
-        predict_proba_alias='predict_proba_spont', datacube_version='301'):
+        predict_proba_alias='predict_proba_spont', datacube_version='301',
+        session_chunk_size=30):
     """Load decoder predictions for spontaneous epochs across multiple sessions.
 
     Aggregates decoder predictions during spontaneous (non-task) periods across
@@ -2339,6 +2362,9 @@ def load_session_wise_decoder_confidence_spont_epoch(
         If True, exclude general anatomical regions and non-neural tissue.
     predict_proba_alias : str, default='predict_proba_spont'
         Column name for predicted probabilities during spontaneous epochs.
+    session_chunk_size : int or None, default=10
+        Number of sessions to process per query. Smaller values lower peak memory
+        at the cost of more parquet scans. None processes all sessions at once.
 
     Returns
     -------
@@ -2391,89 +2417,84 @@ def load_session_wise_decoder_confidence_spont_epoch(
     ... )
     """
 
-    #define grouping columns - maintain compatibility with older results
-    col_names=pl.scan_parquet(results_path)
+    col_names = pl.scan_parquet(results_path).collect_schema().names()
 
     if 'predict_proba_spont' not in col_names and 'decision_function_spont' not in col_names:
         raise ValueError("Neither 'predict_proba_spont' nor 'decision_function_spont' columns found in the results. Please check the results file for the expected columns.")
 
-    grouping_cols = {
-        'session_id',
-        'structure',
-        'bin_center',
-        'bin_size',
-        'electrode_group_names',
-        'unit_subsample_size',
-        'unit_criteria',
-        'time_aligned_to',
-    }
-
-    final_agg_cols = {
-        predict_proba_alias,
-        'trial_index',
-    }
-
-    explode_cols={
-        predict_proba_alias,
-        'trial_index',
-    }
-
-    explode_agg_expr=(
-        pl.col(predict_proba_alias).mean(),
-        pl.col('spont_trial_times').first(),
-        pl.col('spont_epoch_name').first(),
-        pl.col('spont_trial_is_rewarded').first(),
-    )
-
+    key_cols = ['session_id', 'structure', 'unit_subsample_size', 'bin_center', 'bin_size', 'time_aligned_to']
+    # per-group metadata lists: identical across repeats, so keep one copy per group
+    # (carrying these through the explode duplicates each list n_trials times -> O(n_trials^2) memory)
+    meta_cols = ['spont_trial_times', 'spont_epoch_name', 'spont_trial_is_rewarded']
+    value_cols = [predict_proba_alias]
     if 'decision_function_spont' in col_names:
-        final_agg_cols.add('decision_function_spont')
-        explode_cols.add('decision_function_spont')
-        explode_agg_expr += (pl.col('decision_function_spont').mean(),)
+        value_cols.append('decision_function_spont')
 
     combine_multi_probe_expr = get_multi_probe_expr(combine_multi_probe_rec)
 
+    # structure exclusion applied lazily, before any heavy work
+    structure_expr = get_structure_exclusion_expr(exclude_redundant_structures, exclude_general_structures)
+
+    def _load_chunk(sessions):
+        base = (
+            pl.scan_parquet(results_path, extra_columns='ignore')
+            .filter(
+                pl.col('session_id').is_in(sessions),
+                structure_expr,
+            )
+            #make new column that indicates whether a row is the sole recording from a structure in a session
+            .with_columns(
+                pl.col('electrode_group_names').flatten().n_unique().eq(1).over('session_id', 'structure').alias('is_sole_recording'),
+            )
+            #Grab only rows according to combine_multi_probe_rec toggle
+            #Grab only rows that have is_all_trials == True, only these have predict_proba
+            .filter(
+                combine_multi_probe_expr,
+                pl.col('is_all_trials'),
+            )
+        )
+
+        meta_df = (
+            base
+            .select(*key_cols, *meta_cols)
+            .group_by(key_cols)
+            .agg(pl.col(meta_cols).first())
+            .collect(engine='streaming')
+        )
+
+        values_df = (
+            base
+            .select(*key_cols, *value_cols)
+            .with_columns(
+                pl.int_ranges(0, pl.col(predict_proba_alias).list.len()).alias('trial_index')
+            )
+            .explode(*value_cols, 'trial_index')
+            #average across repeats
+            .group_by(*key_cols, 'trial_index')
+            .agg(pl.col(value_cols).mean())
+            #re-aggregate to one list per group
+            .group_by(key_cols)
+            .agg(pl.col(*value_cols, 'trial_index').sort_by('trial_index'))
+            .collect(engine='streaming')
+        )
+
+        return values_df.join(meta_df, on=key_cols, how='left', nulls_equal=True)
+
+    session_list = list(session_list)
+    if not session_chunk_size:
+        session_chunk_size = max(len(session_list), 1)
+    chunks = [
+        _load_chunk(session_list[i:i + session_chunk_size])
+        for i in range(0, len(session_list), session_chunk_size)
+    ]
+
+    if not chunks:
+        raise ValueError("session_list is empty")
+
     decoder_confidence_spont_df = (
-        pl.scan_parquet(results_path,extra_columns='ignore')
-        #make new column that indicates whether a row is the sole recording from a structure in a session
-        .filter(
-            pl.col('session_id').is_in(session_list),
-        )
-        .with_columns(
-            pl.col('electrode_group_names').flatten().n_unique().eq(1).over({'session_id','structure'}).alias('is_sole_recording'),
-        )
-        #Grab only rows according to combine_multi_probe_rec toggle
-        #Grab only rows that have is_all_trials == True, only these have predict_proba
-        .filter(
-            combine_multi_probe_expr,
-            pl.col('is_all_trials'),
-        )
-
-        .with_columns(
-            pl.int_ranges(0, pl.col(predict_proba_alias).list.len()).alias('trial_index')
-        )
-        .drop(
-            'shift_idx', 'is_all_trials', 'electrode_group_names', 'unit_criteria', 'is_sole_recording',
-            'predict_proba', 'predict_proba_all_trials', 'decision_function', 'decision_function_all',
-            'balanced_accuracy_test','balanced_accuracy_train','unit_ids','coefs', 'trial_indices'
-        )
-        .explode(explode_cols)
-        .group_by('session_id', 'structure', 'unit_subsample_size', 'bin_center', 'bin_size', 'time_aligned_to', 'trial_index', )
-        .agg(explode_agg_expr)
-        .group_by(grouping_cols - {'electrode_group_names', 'unit_criteria'})
-        .agg(
-            pl.col('spont_trial_times').first(),
-            pl.col('spont_epoch_name').first(),
-            pl.col('spont_trial_is_rewarded').first(),
-            pl.col(final_agg_cols).sort_by('trial_index')
-        )
-        .sort('session_id','structure', 'unit_subsample_size', 'bin_center', 'bin_size', 'time_aligned_to', )
-        .collect(engine='streaming')
-    )
-
-    decoder_confidence_spont_df = exclude_structures_from_df(
-        decoder_confidence_spont_df,
-        exclude_redundant_structures=exclude_redundant_structures,
-        exclude_general_structures=exclude_general_structures
+        pl.concat(chunks, how='vertical_relaxed')
+        .select(*key_cols, *meta_cols, *value_cols, 'trial_index')
+        .sort(key_cols)
     )
 
     return decoder_confidence_spont_df
@@ -2868,6 +2889,7 @@ def generate_trials_table_with_decoder_confidence(
     ):
 
     all_structures=[]
+    trials_list=[]
 
     # #for each unique session
     for ss,session_id in enumerate(session_list):
@@ -2884,10 +2906,10 @@ def generate_trials_table_with_decoder_confidence(
         session_labels=session_confidence['labels'].values[0] if 'labels' in session_confidence.columns else None
 
         #load trials table & performance table
-        trials=all_trials.query('session_id==@session_id')
+        trials=all_trials.query('session_id==@session_id').copy()
         performance=all_performance.query('session_id==@session_id')
 
-        if len(session_confidence['predict_proba'].iloc[0])!=len(trials):
+        if not any(len(p)==len(trials) for p in session_confidence['predict_proba']):
             print(f'session_id {session_id} has different number of trials than predict_proba table, skipping...')
             continue
 
@@ -2909,6 +2931,11 @@ def generate_trials_table_with_decoder_confidence(
                 continue
             structure_predict_proba=structure_confidence['predict_proba'].values[0]
 
+            if len(structure_predict_proba)!=len(trials):
+                print(f'session_id {session_id}, structure {structure}: predict_proba length '
+                      f'({len(structure_predict_proba)}) != number of trials ({len(trials)}), skipping structure...')
+                continue
+
             if normalize_by_block:
                 block_normalized_predict_proba=np.full(len(trials), np.nan)
                 for block_index in trials['block_index'].unique():
@@ -2923,12 +2950,12 @@ def generate_trials_table_with_decoder_confidence(
             if structure not in all_structures:
                 all_structures.append(structure)
 
-        if ss==0:
-            all_trials_with_decoder_confidence=trials
-        else:
-            all_trials_with_decoder_confidence=pd.concat([all_trials_with_decoder_confidence,trials],axis=0,ignore_index=True)
+        trials_list.append(trials)
 
-    return all_trials_with_decoder_confidence
+    if len(trials_list)==0:
+        raise ValueError('no sessions had matching predict_proba data')
+
+    return pd.concat(trials_list,axis=0,ignore_index=True)
 
 
 
