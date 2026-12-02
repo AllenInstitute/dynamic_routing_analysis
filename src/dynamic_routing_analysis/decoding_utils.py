@@ -831,7 +831,7 @@ def decoder_helper(input_data,labels,decoder_type='linearSVC',crossval='5_fold',
         from sklearn.svm import LinearSVC
         if regularization is None:
             regularization = 1.0
-        if penalty is not None:
+        if penalty is None:
             penalty = 'l2'
         if solver is not None:
             logger.warning('Solver not used for LinearSVC')
@@ -4414,8 +4414,9 @@ def wrap_decoder_helper(
                             if params.label_to_decode in ["is_response", "is_target", "is_rewarded"]:
                                 result['decision_function'] = _result['decision_function'].tolist()
                                 result['decision_function_all'] = _result['decision_function_all'].tolist()
-                                result['predict_proba'] = _result['predict_proba'][:, np.where(_result['label_names'] is True)[0][0]].tolist()
-                                result['predict_proba_all_trials'] = _result['predict_proba_all_trials'][:, np.where(_result['label_names'] is True)[0][0]].tolist()
+                                true_col = np.flatnonzero(_result['label_names'] == True)[0]  # noqa: E712 (elementwise comparison)
+                                result['predict_proba'] = _result['predict_proba'][:, true_col].tolist()
+                                result['predict_proba_all_trials'] = _result['predict_proba_all_trials'][:, true_col].tolist()
                             elif params.label_to_decode=="stim_name":
                                 #if decoding only 2 stimuli
                                 if len(_result['label_names'])==2:
