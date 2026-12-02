@@ -15,6 +15,7 @@ import multiprocessing
 import os
 import random
 import uuid
+import warnings
 from collections.abc import Iterable, Sequence
 from typing import Annotated, Literal
 
@@ -463,15 +464,194 @@ class Params(pydantic_settings.BaseSettings):
 # end of run params ------------------------------------------------ #
 
 
-def _cross_temporal_fold_accuracy(train_win: dict, test_win: dict) -> list[float]:
+_CROSS_TEMPORAL_NULL_COLUMNS = frozenset({
+    'labels',
+    'train_set_indices',
+    'train_trials',
+    'test_set_indices',
+    'test_trials',
+    'trial_indices',
+    'unit_ids',
+    'coefs',
+    'coef_crossval_indices',
+    'coefs_all',
+})
+"""Per-window list columns that are identical for every off-diagonal (is_cross_temporal) row
+sharing a train window. They are set to null in those rows to avoid materializing
+n_windows**2 copies when building the results table: recover them by joining to the
+diagonal row on (session_id, structure, repeat_idx, train_test_split_label, train_time_aligned_to, train_bin_center)."""
+
+
+def _cross_temporal_template(result: dict) -> dict:
+    """Copy of a diagonal result row with per-window and per-trial columns nulled, used as the
+    base for off-diagonal cross-temporal rows."""
+    return {
+        k: None if (
+            k in _CROSS_TEMPORAL_NULL_COLUMNS
+            or k.startswith('predict_proba')
+            or k.startswith('decision_function')
+        ) else v
+        for k, v in result.items()
+    }
+
+
+def _get_obs_intervals(unit_ids: Sequence[str]) -> dict[str, np.ndarray]:
+    """Map unit_id -> (n_intervals, 2) array of observed [start, stop] times."""
+    units_df = (
+        datacube_utils.get_lf('unit_metrics', nwb=False)
+        .filter(pl.col('unit_id').is_in(list(unit_ids)))
+        .select('unit_id', 'obs_intervals')
+        .unique('unit_id')
+        .collect()
+    )
+    unit_id_to_obs_intervals = {}
+    for unit_id, obs_intervals in zip(units_df['unit_id'].to_list(), units_df['obs_intervals'].to_list()):
+        if obs_intervals is None:
+            obs_intervals = []
+        # nulls become NaN, which never fail the observed check below (same as polars null semantics)
+        unit_id_to_obs_intervals[unit_id] = np.array(obs_intervals, dtype=np.float64).reshape(-1, 2)
+    return unit_id_to_obs_intervals
+
+
+def _is_observed(obs_intervals: np.ndarray | None, start_times: np.ndarray, stop_times: np.ndarray) -> np.ndarray:
+    """True for each [start, stop] interval that lies entirely within at least one observed interval.
+    Matches `utils.insert_is_observed`: a unit with no obs_intervals is considered always observed."""
+    if obs_intervals is None or len(obs_intervals) == 0:
+        return np.ones(len(start_times), dtype=bool)
+    not_observed = (
+        (obs_intervals[:, 0][None, :] > start_times[:, None])
+        | (obs_intervals[:, 1][None, :] < stop_times[:, None])
+    )
+    return (~not_observed).any(axis=1)
+
+
+def _get_binned_spike_counts(
+    trials: pl.DataFrame,
+    unit_ids: Sequence[str],
+    event_column_name: str,
+    windows: Sequence[tuple[float, float]],
+    unit_chunk_size: int = 200,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Count spikes for every unit, trial and window in a single pass over each unit's spike times.
+
+    Replaces calling `utils.get_per_trial_spike_times` once per window: spike times are read once
+    (in chunks of `unit_chunk_size` units to cap peak memory) and all windows are counted together.
+
+    Counts spikes in [event + window_start, event + window_stop) - same convention as
+    `utils.get_per_trial_spike_times`. Trials with a null event time are dropped, as are trials
+    in which any of the units was not observed (see `utils.insert_is_observed`).
+
+    Returns
+    -------
+    trial_index : (n_trials,) array of trial_index values, ascending
+    counts : (n_windows, n_trials, n_units) uint16 array; units in the order given by `unit_ids`
+    """
+    unit_ids = list(unit_ids)
+    if not unit_ids:
+        raise ValueError('unit_ids must be a non-empty iterable')
+    trials = trials.filter(pl.col(event_column_name).is_not_null()).sort('trial_index')
+    event_times = trials[event_column_name].to_numpy().astype(np.float64)
+    trial_start_times = trials['start_time'].to_numpy().astype(np.float64)
+    trial_stop_times = trials['stop_time'].to_numpy().astype(np.float64)
+    window_starts = np.array([w[0] for w in windows], dtype=np.float64)
+    window_stops = np.array([w[1] for w in windows], dtype=np.float64)
+    interval_starts = event_times[:, None] + window_starts[None, :] # (n_trials, n_windows)
+    interval_stops = event_times[:, None] + window_stops[None, :]
+
+    max_count = np.iinfo(np.uint16).max
+    counts = np.empty((len(windows), len(trials), len(unit_ids)), dtype=np.uint16)
+    is_observed = np.empty((len(trials), len(unit_ids)), dtype=bool)
+    unit_id_to_obs_intervals = _get_obs_intervals(unit_ids)
+
+    for chunk_start in range(0, len(unit_ids), unit_chunk_size):
+        chunk_unit_ids = unit_ids[chunk_start: chunk_start + unit_chunk_size]
+        unit_id_to_spike_times = utils.get_spike_times(chunk_unit_ids)
+        for unit_idx, unit_id in enumerate(chunk_unit_ids, start=chunk_start):
+            spike_times = np.asarray(unit_id_to_spike_times.pop(unit_id), dtype=np.float64)
+            unit_counts = (
+                np.searchsorted(spike_times, interval_stops)
+                - np.searchsorted(spike_times, interval_starts)
+            )
+            if unit_counts.size and unit_counts.max() > max_count:
+                raise ValueError(f"Spike count exceeds uint16 range for {unit_id}")
+            counts[:, :, unit_idx] = unit_counts.T
+            is_observed[:, unit_idx] = _is_observed(
+                unit_id_to_obs_intervals.get(unit_id), trial_start_times, trial_stop_times,
+            )
+        del unit_id_to_spike_times
+
+    keep = is_observed.all(axis=1)
+    n_partial = int((is_observed.any(axis=1) & ~keep).sum())
+    if n_partial:
+        logger.warning(
+            f"{n_partial} trials observed for only a subset of {len(unit_ids)} units: excluding these trials"
+        )
+    trial_index = trials['trial_index'].to_numpy()
+    if not keep.all():
+        trial_index = trial_index[keep]
+        counts = counts[:, keep, :]
+    return trial_index, counts
+
+
+def _spike_counts_df_to_array(
+    spike_counts_df: pl.DataFrame,
+    value_column: str = 'n_spikes_window',
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Convert a long table (one row per trial x unit) to a (n_trials, n_units) array, with
+    trials and units in ascending order. Returns (trial_index, unit_ids, array)."""
+    spike_counts_df = spike_counts_df.sort('trial_index', 'unit_id')
+    trial_index = spike_counts_df['trial_index'].unique(maintain_order=True).to_numpy()
+    unit_ids = spike_counts_df['unit_id'].unique().sort().to_numpy()
+    if len(spike_counts_df) != len(trial_index) * len(unit_ids):
+        raise ValueError(
+            f"Spike counts table is not complete: {len(spike_counts_df)=} rows for {len(trial_index)} trials x {len(unit_ids)} units"
+        )
+    array = spike_counts_df[value_column].to_numpy().reshape(len(trial_index), len(unit_ids))
+    return trial_index, unit_ids, array
+
+
+def _positive_class(label_names: np.ndarray, label_to_decode: str, labels_as_index: bool):
+    """The class whose predict_proba column is saved for `label_to_decode` (same choice as the
+    per-window results), as the value it takes in decoder_helper's `labels`. None when there is
+    no single positive class (e.g. decoding 4 stimuli)."""
+    label_names = np.asarray(label_names)
+    if label_to_decode in ('rewarded_modality', 'context_appropriate_for_response'):
+        positive = 'vis'
+    elif label_to_decode in ('is_response', 'is_target', 'is_rewarded'):
+        positive = True
+    elif label_to_decode == 'stim_name' and len(label_names) == 2:
+        positive = 'vis1' if 'vis1' in label_names else 'sound1'
+    else:
+        return None
+    idx = np.flatnonzero(label_names == positive)
+    if len(idx) == 0:
+        return None
+    return int(idx[0]) if labels_as_index else label_names[idx[0]]
+
+
+def _cross_temporal_fold_accuracy(
+    train_win: dict,
+    test_win: dict,
+    return_trial_predictions: bool = False,
+) -> tuple[list[float], np.ndarray | None, np.ndarray | None]:
     """Apply each of train_win's cross-validated fold models to test_win's data at the
-    matched held-out test trials (aligned by trial_index), returning per-fold balanced accuracy."""
+    matched held-out test trials (aligned by trial_index).
+
+    Returns (per-fold balanced accuracy, predict_proba, decision_function). The trial-level
+    predictions are only computed if `return_trial_predictions`: one value per trial of the
+    train window (in train_win['trial_index'] order, matching the diagonal row's trial_indices),
+    averaged over the folds in which the trial was held out, and NaN for trials missing from
+    test_win. predict_proba is for train_win['positive_class']; either output is None when it
+    has no single column (no positive class, or a multi-class decision function)."""
     scaler = train_win['scaler']
     test_array = test_win['array']
     test_pos_by_tidx = {int(t): i for i, t in enumerate(test_win['trial_index'])}
     train_trial_index = train_win['trial_index']
     train_labels = np.asarray(train_win['labels'])
+    positive_class = train_win.get('positive_class')
     fold_acc: list[float] = []
+    fold_proba: list[np.ndarray] = []
+    fold_decision: list[np.ndarray] = []
     for clf_fold, test_pos in zip(train_win['fold_models'], train_win['test_trials']):
         test_pos = np.asarray(test_pos)
         fold_tidx = train_trial_index[test_pos]
@@ -484,13 +664,36 @@ def _cross_temporal_fold_accuracy(train_win: dict, test_win: dict) -> list[float
         y_hat = clf_fold.predict(X)
         y_true = train_labels[test_pos[keep]]
         fold_acc.append(balanced_accuracy_score(y_true, y_hat, adjusted=False))
-    return fold_acc
+        if not return_trial_predictions:
+            continue
+        held_out = test_pos[keep]
+        if positive_class is not None and hasattr(clf_fold, 'predict_proba'):
+            col = np.flatnonzero(clf_fold.classes_ == positive_class)
+            if len(col):
+                proba = np.full(len(train_labels), np.nan)
+                proba[held_out] = clf_fold.predict_proba(X)[:, col[0]]
+                fold_proba.append(proba)
+        if hasattr(clf_fold, 'decision_function'):
+            decision = clf_fold.decision_function(X)
+            if decision.ndim == 1:
+                full = np.full(len(train_labels), np.nan)
+                full[held_out] = decision
+                fold_decision.append(full)
+
+    def _mean_over_folds(per_fold: list[np.ndarray]) -> np.ndarray | None:
+        if not per_fold:
+            return None
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', category=RuntimeWarning)  # all-NaN trials
+            return np.nanmean(np.vstack(per_fold), axis=0)
+
+    return fold_acc, _mean_over_folds(fold_proba), _mean_over_folds(fold_decision)
 
 
 def decoder_helper(input_data,labels,decoder_type='linearSVC',crossval='5_fold',
                    crossval_index=None,labels_as_index=False,train_test_split_input=None,train_test_split_label=None,
                    regularization=None,penalty=None,l1_ratio=None,solver=None,n_jobs=None,set_random_state=None,
-                   other_data=None,scaler='robust',return_fold_models=False,sel_train_indices=None):
+                   other_data=None,scaler='robust',return_fold_models=False,train_mask=None):
     """Train and evaluate a decoder to predict labels from input data.
 
     This function provides a flexible interface for training various classification
@@ -551,8 +754,10 @@ def decoder_helper(input_data,labels,decoder_type='linearSVC',crossval='5_fold',
     return_fold_models : bool, default=False
         If True, also return a genuine per-fold fitted model for each cross-validation
         split (captured before the final all-trials refit) under output key 'fold_models'.
-    sel_train_indices : array-like, optional
-        Indices of selected training trials. If provided, only these trials will be used for training.
+    train_mask : array-like of bool, shape (n_samples,), optional
+        Rows of `input_data` that may be used for training. If provided, each fold's
+        training set (and the final all-trials fit) is restricted to rows where the mask
+        is True; test sets are unchanged.
 
     Returns
     -------
@@ -666,14 +871,13 @@ def decoder_helper(input_data,labels,decoder_type='linearSVC',crossval='5_fold',
         if regularization is None:
             regularization = 1.0
         if penalty is not None:
-            # penalty = 'l2'
             logger.warning('Penalty is deprecated for logistic regression, use l1_ratio instead.')
         if l1_ratio is None:
             l1_ratio = 0 # default to 0, or L2
         if solver is None:
             solver = 'lbfgs'
-        clf=LogisticRegression(max_iter=5000,class_weight='balanced',
-                               C=regularization,penalty=penalty,solver=solver,n_jobs=n_jobs)
+        clf=LogisticRegression(max_iter=5000,class_weight='balanced',l1_ratio=l1_ratio,
+                               C=regularization,solver=solver,n_jobs=n_jobs)
 
     output={}
 
@@ -965,10 +1169,21 @@ def decoder_helper(input_data,labels,decoder_type='linearSVC',crossval='5_fold',
                             'leave_2_blocks_out_half_block_shifts_wraparound', 'leave_2_half_blocks_out_full_block_shifts',
                             '5x_5_fold']
 
-    for train,test in train_test_split:
+    if train_mask is not None:
+        train_mask = np.asarray(train_mask, dtype=bool)
+        if train_mask.shape != (len(y),):
+            raise ValueError(f"train_mask must have shape ({len(y)},), got {train_mask.shape}")
 
-        if sel_train_indices is not None:
-            train = [i for i in train if i in sel_train_indices]
+    for fold_idx, (train,test) in enumerate(train_test_split):
+
+        if train_mask is not None:
+            train = np.asarray(train, dtype=int)
+            train = train[train_mask[train]]
+            if len(np.unique(y[train])) < 2:
+                raise ValueError(
+                    f"Fold {fold_idx}: selected training trials contain fewer than 2 classes "
+                    f"({len(train)} trials remain after applying train_mask)"
+                )
 
         clf.fit(X[train],y[train])
         prediction=clf.predict(X[test])
@@ -1046,8 +1261,11 @@ def decoder_helper(input_data,labels,decoder_type='linearSVC',crossval='5_fold',
         else:
             decision_function=np.nanmean(np.stack(decision_function_all, axis=1),axis=1)
 
-    #fit on all trials
-    clf.fit(X, y)
+    #fit on all trials (restricted to selected training trials, if any), predict on all trials
+    if train_mask is not None:
+        clf.fit(X[train_mask], y[train_mask])
+    else:
+        clf.fit(X, y)
     ypred = clf.predict(X)
 
     if other_data is not None:
@@ -3452,6 +3670,89 @@ def correlate_predict_proba_across_structures(
     predict_proba_corr_df=pd.DataFrame(predict_proba_corr_dict)
     return predict_proba_corr_df
 
+def process_cross_temporal_decoding(
+        session_list,
+        results_path,
+        savepath):
+
+    #to save memory loop through each session individually, then save output to savepath
+
+    for sel_session in session_list:
+
+        cross_temporal_decoding_results = {
+            'session_id': [],
+            'structure': [],
+            'bin_centers': [],
+            'n_timebins': [],
+            'cross_temporal_matrix': []
+        }
+
+        results = (
+            pl.scan_parquet(results_path)
+            .filter(
+                # pl.col('structure').eq(sel_structure),
+                pl.col('time_aligned_to').eq('stim_start_time'),
+                pl.col('session_id').eq(sel_session)
+            )
+            .with_columns(
+                pl.col('bin_center').round(decimals=3),
+                pl.col('train_bin_center').round(decimals=3),
+                pl.col('test_bin_center').round(decimals=3)
+            )
+            .sort('bin_center','train_bin_center','test_bin_center')
+            .collect()
+        )
+
+        if results.shape[0] == 0:
+            print(f"No results for session: {sel_session}")
+            continue
+
+        #find how many timebins there are
+        timebins = results.filter(pl.col('is_cross_temporal') == False).select(pl.col('bin_center')).unique()
+        n_timebins = timebins.shape[0]
+
+        #loop through each structure
+        for structure in results.select(pl.col('structure')).unique()['structure']:
+            structure_results = results.filter(pl.col('structure').eq(structure))
+
+            #make a matrix to store the cross-temporal results
+            cross_temporal_matrix = np.full((n_timebins, n_timebins), np.nan)
+
+            #first get non-cross temporal decoding for each timebin, average across repeats, and add to matrix
+            non_cross_temporal_results = structure_results.filter(pl.col('is_cross_temporal') == False)
+            for i, timebin in enumerate(timebins['bin_center']):
+                mean_result = non_cross_temporal_results.filter(
+                    (pl.col('bin_center') == timebin) &
+                    (pl.col('time_aligned_to').eq('stim_start_time'))
+                ).select(pl.col('balanced_accuracy_test')).to_numpy().mean()
+                cross_temporal_matrix[i, i] = mean_result
+
+            #then get cross temporal decoding for each train-test bin combination, average across repeats, and fill in matrix
+            cross_temporal_results = structure_results.filter(pl.col('is_cross_temporal') == True)
+            for i, train_timebin in enumerate(timebins['bin_center']):
+                for j, test_timebin in enumerate(timebins['bin_center']):
+                    if i==j:
+                        continue
+                    mean_result = cross_temporal_results.filter(
+                        (pl.col('train_bin_center') == train_timebin) &
+                        (pl.col('test_bin_center') == test_timebin) &
+                        (pl.col('train_time_aligned_to').eq('stim_start_time')) &
+                        (pl.col('test_time_aligned_to').eq('stim_start_time'))
+                    ).select(pl.col('balanced_accuracy_test')).to_numpy().mean()
+                    cross_temporal_matrix[i, j] = mean_result
+            if cross_temporal_results.shape[0] > 0:
+                cross_temporal_decoding_results['session_id'].append(sel_session)
+                cross_temporal_decoding_results['structure'].append(structure)
+                cross_temporal_decoding_results['bin_centers'].append(timebins['bin_center'].to_numpy())
+                cross_temporal_decoding_results['n_timebins'].append(n_timebins)
+                cross_temporal_decoding_results['cross_temporal_matrix'].append(list(cross_temporal_matrix))
+
+        cross_temporal_decoding_results=pd.DataFrame(cross_temporal_decoding_results)
+        cross_temporal_decoding_results.to_parquet(f"{savepath}\\cross_temporal_decoding_results_{sel_session}.parquet")
+
+        print(f"Finished processing session: {sel_session}")
+
+
 def decode_context_with_linear_shift(
     session_ids: str | Iterable[str],
     params: Params,
@@ -3635,17 +3936,23 @@ def wrap_decoder_helper(
         .collect()
     )
 
-    sel_train_indices_np = (
+    # trial_index values (not row positions) of trials eligible for training, evaluated on the
+    # session's full trials table. Converted to a per-row mask once the decoded trials are known,
+    # since trials_filter, obs intervals, null event times and shifts all change row positions.
+    # None when every trial is eligible (the default), so no masking is done.
+    _session_trial_index = (
         datacube_utils.get_lf('trials', nwb=False)
-        .filter(
-            pl.col('session_id') == session_id,
-        ).filter(
-            params.sel_train_indices,
-        )
-        .select(pl.col('trial_index'))
+        .filter(pl.col('session_id') == session_id)
+        .select('trial_index', params.sel_train_indices.alias('_is_sel_train'))
         .collect()
-        .to_numpy()
     )
+    sel_train_trial_index: np.ndarray | None = (
+        _session_trial_index.filter(pl.col('_is_sel_train'))['trial_index'].to_numpy()
+    )
+    if len(sel_train_trial_index) == len(_session_trial_index):
+        sel_train_trial_index = None
+    else:
+        logger.info(f"{session_id}: {len(sel_train_trial_index)}/{len(_session_trial_index)} trials selected for training")
 
     def _selected_unit_ids() -> pl.Series:
         """Unit ids for this session/structure/probe combination.
@@ -3794,14 +4101,35 @@ def wrap_decoder_helper(
     # cache per-window aligned data + fold models for optional cross-temporal decoding (opt-in, memory-heavy)
     ct_cache: dict = {}
 
-    for interval_config in params.spike_count_interval_configs:
-        for start, stop in interval_config.intervals:
+    # every unit used in any repeat, in ascending unit_id order (the column order of all spike count arrays below)
+    count_unit_ids = np.array(sorted(set(resample_unit_ids.ravel().tolist())))
 
+    # optional precomputed spike counts (e.g. GLM residuals): a single window, reused for every interval
+    other_spike_counts = None
+    if params.load_other_spikes_table:
+        if params.other_spikes_table_path is None:
+            raise ValueError('other_spikes_table_path must be provided if load_other_spikes_table is True')
+        other_spike_counts = _spike_counts_df_to_array(
+            pl.scan_parquet(params.other_spikes_table_path)
+            .filter(
+                pl.col('unit_id').is_in(_selected_unit_ids()),
+                pl.col('n_spikes_window').is_not_null(),
+            )
+            .collect()
+        )
+        logger.debug(f"Got spike counts from {params.other_spikes_table_path}: {other_spike_counts[2].shape}")
+
+    for interval_config in params.spike_count_interval_configs:
+
+        if params.use_cumulative_spike_counts and params.sliding_window_size is not None:
+            logger.exception('cumulative_spike_counts and sliding_window_size are incompatible, select only one to use')
+
+        # (start, stop, start_original, stop_original) for each decoding window
+        windows = []
+        for start, stop in interval_config.intervals:
+            start_original = stop_original = None
             #option to use cumulative spike counts
             #change start to equal the start of the first interval
-            if params.use_cumulative_spike_counts and params.sliding_window_size is not None:
-                 logger.exception('cumulative_spike_counts and sliding_window_size are incompatible, select only one to use')
-
             if params.use_cumulative_spike_counts:
                 start_original=np.copy(start)
                 start=interval_config.intervals[0][0]
@@ -3812,84 +4140,37 @@ def wrap_decoder_helper(
                 start=(start_original+stop_original)/2-(params.sliding_window_size/2)
                 stop=(start_original+stop_original)/2+(params.sliding_window_size/2)
                 #start=stop-params.sliding_window_size
+            windows.append((start, stop, start_original, stop_original))
 
-
-            #option to subtract trialwise baseline, defined as 500ms before event (stimulus)
+        if other_spike_counts is None:
+            # read spike times once and count all windows for this event column together
+            count_windows = [(start, stop) for start, stop, *_ in windows]
             if params.baseline_subtraction:
-                spike_counts_df = (
-                    utils.get_per_trial_spike_times(
-                        intervals={
-                            'n_spikes_baseline': (
-                                pl.col(interval_config.event_column_name) + -0.5,
-                                pl.col(interval_config.event_column_name) + 0
-                            ),
-                            'n_spikes_window': (
-                                pl.col(interval_config.event_column_name) + start,
-                                pl.col(interval_config.event_column_name) + stop,
-                            ),
-                        },
-                        trials_frame=all_trials,
-                        as_counts=True,
-                        unit_ids=_selected_unit_ids(),
-                    )
-                    .with_columns(
-                        pl.col('n_spikes_baseline')*2*(stop-start),
-                        #get firing rate, then extrapolate spike counts to the bin size used
-                    )
-                    .with_columns(
-                        pl.col('n_spikes_window').sub(pl.col('n_spikes_baseline'))
-                    )
-                    .filter(
-                        pl.col('n_spikes_window').is_not_null(),
-                        # only keep observed trials
-                    )
-                    .sort('trial_index', 'unit_id')
-                )
+                #option to subtract trialwise baseline, defined as 500ms before event (stimulus)
+                count_windows.append((-0.5, 0))
+            window_trial_index, window_counts = _get_binned_spike_counts(
+                trials=all_trials,
+                unit_ids=count_unit_ids.tolist(),
+                event_column_name=interval_config.event_column_name,
+                windows=count_windows,
+            )
+            if params.baseline_subtraction:
+                baseline_counts = window_counts[-1].astype(np.float64)
+            logger.debug(f"Got spike counts from datacube: {window_counts.shape} (windows, trials, units)")
 
-                logger.debug(f"Got spike counts with baseline subtraction: {spike_counts_df.shape} rows")
+        for window_idx, (start, stop, start_original, stop_original) in enumerate(windows):
 
+            # (n_trials, n_units) array, trials ascending by trial_index, units ascending by unit_id
+            if other_spike_counts is not None:
+                spike_trial_index, spike_unit_ids, spike_counts = other_spike_counts
             else:
-                if params.load_other_spikes_table:
+                spike_trial_index, spike_unit_ids = window_trial_index, count_unit_ids
+                spike_counts = window_counts[window_idx]
+                if params.baseline_subtraction:
+                    #get firing rate, then extrapolate spike counts to the bin size used
+                    spike_counts = spike_counts - baseline_counts*2*(stop-start)
 
-                    if params.other_spikes_table_path is None:
-                        raise ValueError('other_spikes_table_path must be provided if load_other_spikes_table is True')
-                    
-                    unit_ids=_selected_unit_ids()
-
-                    spike_counts_df = (
-                        pl.scan_parquet(params.other_spikes_table_path)
-                        .filter(
-                            pl.col('unit_id').is_in(unit_ids),
-                            pl.col('n_spikes_window').is_not_null(),
-                        ).sort('trial_index', 'unit_id')
-                    ).collect()
-
-                    logger.debug(f"Got spike counts from {params.other_spikes_table_path}: {spike_counts_df.shape} rows")
-
-                else:
-                    spike_counts_df = (
-                        utils.get_per_trial_spike_times(
-                            intervals={
-                                'n_spikes_window': (
-                                    pl.col(interval_config.event_column_name) + start,
-                                    pl.col(interval_config.event_column_name) + stop,
-                                ),
-                            },
-                            trials_frame=all_trials,
-                            as_counts=True,
-                            unit_ids=_selected_unit_ids(),
-                        )
-                        .filter(
-                            pl.col('n_spikes_window').is_not_null(),
-                            # only keep observed trials
-                        )
-                        .sort('trial_index', 'unit_id')
-                    )
-                    logger.debug(f"Got spike counts from datacube: {spike_counts_df.shape} rows")
-                # len == n_units x n_trials, with spike counts in a column
-                # sequence of unit_ids is used later: don't re-sort!
-
-            if len(spike_counts_df) == 0:
+            if len(spike_trial_index) == 0:
                 logger.warning(f"No spike counts found for {session_id} {structure} {electrode_group_names} in interval {start}-{stop}; skipping")
                 continue
 
@@ -3898,7 +4179,7 @@ def wrap_decoder_helper(
                     all_trials
                     .filter(
                         pl.col('session_id') == session_id,
-                        pl.col('trial_index').is_in(spike_counts_df['trial_index'].unique()),
+                        pl.col('trial_index').is_in(spike_trial_index.tolist()),
                         # obs_intervals may affect number of trials available
                     )
                     .sort('trial_index')
@@ -3909,7 +4190,7 @@ def wrap_decoder_helper(
                     all_trials
                     .filter(
                         pl.col('session_id') == session_id,
-                        pl.col('trial_index').is_in(spike_counts_df['trial_index'].unique()),
+                        pl.col('trial_index').is_in(spike_trial_index.tolist()),
                         # obs_intervals may affect number of trials available
                     )
                     .sort('trial_index')
@@ -3947,6 +4228,16 @@ def wrap_decoder_helper(
             if trials.n_unique('block_index') != params.n_blocks_expected:
                 raise NotEnoughBlocksError(f'Expecting {params.n_blocks_expected} blocks: {session_id} {structure} has {trials.n_unique("block_index")} blocks of observed ephys data')
             logger.debug(f"Got {len(trials)} trials")
+            assert np.array_equal(trials['trial_index'].to_numpy(), spike_trial_index), "spike count rows are not aligned with trials"
+
+            # per-row mask aligned with `trials` (and spike count rows)
+            if sel_train_trial_index is None:
+                sel_train_mask = None
+            else:
+                sel_train_mask = np.isin(trials['trial_index'].to_numpy(), sel_train_trial_index)
+                if not sel_train_mask.any():
+                    logger.warning(f"No selected training trials remain for {session_id} {structure} {electrode_group_names} in interval {start}-{stop}; skipping")
+                    continue
 
             label_to_decode = trials[params.label_to_decode].to_numpy().squeeze()
 
@@ -3966,18 +4257,11 @@ def wrap_decoder_helper(
                     if train_test_split_label is None:
                         train_test_split_input=None
 
-                    filtered_unit_df = spike_counts_df.filter(pl.col('unit_id').is_in(resample_unit_ids[repeat_idx]))
+                    unit_cols = np.flatnonzero(np.isin(spike_unit_ids, resample_unit_ids[repeat_idx]))
+                    spike_counts_array = spike_counts[:, unit_cols]
+                    logger.debug(f"Selected spike counts array: {spike_counts_array.shape}")
 
-                    spike_counts_array = (
-                        filtered_unit_df
-                        .select('n_spikes_window')
-                        .to_numpy()
-                        .squeeze()
-                        .reshape(filtered_unit_df.n_unique('trial_index'), filtered_unit_df.n_unique('unit_id'))
-                    )
-                    logger.debug(f"Reshaped spike counts array: {spike_counts_array.shape}")
-
-                    unit_ids = filtered_unit_df['unit_id'].unique(maintain_order=True).to_list()
+                    unit_ids = spike_unit_ids[unit_cols].tolist()
 
                     logger.debug(f"Repeat {repeat_idx}: selected {len(sel_unit_idx)} units")
 
@@ -4010,10 +4294,14 @@ def wrap_decoder_helper(
                             assert last_trial_index > first_trial_index, f"{last_trial_index=}, {first_trial_index=}"
                             assert last_trial_index <= spike_counts_array.shape[0], f"{last_trial_index=}, {spike_counts_array.shape[0]=}"
                             data = spike_counts_array[first_trial_index: last_trial_index, :]
+                            # select training rows by the trial the neural data came from, so the
+                            # shifted null decoders train on the same kind of trials as shift 0
+                            train_mask = None if sel_train_mask is None else sel_train_mask[first_trial_index: last_trial_index]
                         else:
                             labels = label_to_decode
                             crossval_index=trials['block_index'].to_numpy().squeeze()
                             data = spike_counts_array[:, :]
+                            train_mask = sel_train_mask
 
                             if params.test_across_context:
                                 rng = np.random.default_rng()
@@ -4088,7 +4376,7 @@ def wrap_decoder_helper(
                             other_data=spont_data,
                             scaler=params.scaler,
                             return_fold_models=params.cross_temporal_decoding and is_all_trials,
-                            sel_train_indices=sel_train_indices_np,
+                            train_mask=train_mask,
                         )
                         result = {}
                         result['balanced_accuracy_test'] = _result['balanced_accuracy_test'].item()
@@ -4219,7 +4507,10 @@ def wrap_decoder_helper(
                                     'scaler': _result['scaler'],
                                     'test_trials': _result['test_trials'],
                                     'labels': np.asarray(_result['labels']),
-                                    'template': dict(result),
+                                    'positive_class': _positive_class(
+                                        _result['label_names'], params.label_to_decode, params.labels_as_index,
+                                    ),
+                                    'template': _cross_temporal_template(result),
                                 }
 
                         results.append(result)
@@ -4250,7 +4541,10 @@ def wrap_decoder_helper(
                     test_win = windows[test_key]
                     if test_win['array'].shape[1] != n_train_features:
                         continue
-                    fold_acc = _cross_temporal_fold_accuracy(train_win, test_win)
+                    fold_acc, ct_predict_proba, ct_decision_function = _cross_temporal_fold_accuracy(
+                        train_win, test_win,
+                        return_trial_predictions=params.save_cross_temporal_trial_predictions,
+                    )
                     if not fold_acc:
                         continue
                     row = dict(train_win['template'])
@@ -4262,14 +4556,19 @@ def wrap_decoder_helper(
                     row['balanced_accuracy_test'] = float(np.nanmean(fold_acc))
                     row['balanced_accuracy_test_all'] = [float(a) for a in fold_acc]
                     row['balanced_accuracy_train'] = None
-                    # per-trial outputs don't apply off-diagonal
-                    if params.save_cross_temporal_trial_predictions:
-                        row['predict_proba'] = [float(a) for a in test_win['predict_proba']]
-                        row['decision_function'] = [float(a) for a in test_win['decision_function']]
+                    # per-trial outputs from the diagonal don't apply off-diagonal
                     for k in list(row.keys()):
                         if k.startswith('predict_proba') or k.startswith('decision_function'):
                             row[k] = None
                     row['trial_indices'] = None
+                    if params.save_cross_temporal_trial_predictions:
+                        # cross-validated predictions of the train window's decoder on the test
+                        # window's data, in the train window's trial order (join to the diagonal
+                        # row for trial_indices); NaN where the trial is missing from the test window
+                        if ct_predict_proba is not None:
+                            row['predict_proba'] = ct_predict_proba.tolist()
+                        if ct_decision_function is not None:
+                            row['decision_function'] = ct_decision_function.tolist()
                     results.append(row)
 
     with lock or contextlib.nullcontext():
