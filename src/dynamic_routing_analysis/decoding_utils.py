@@ -34,6 +34,7 @@ import pydantic_settings
 import pydantic_settings.sources
 import tqdm
 import upath
+from scipy import stats
 from sklearn.metrics import balanced_accuracy_score
 from sklearn.model_selection import StratifiedKFold
 from sklearn.preprocessing import RobustScaler, StandardScaler
@@ -2880,8 +2881,6 @@ def exclude_instruction_trials(input, is_instruction_trial):
 def generate_trials_table_with_decoder_confidence(
         predict_proba_pd,
         session_list,
-        all_trials,
-        all_performance,
         sel_unit_subsample_size,
         sel_bin_center,
         sel_time_aligned_to='stim_start_time', 
@@ -2890,6 +2889,9 @@ def generate_trials_table_with_decoder_confidence(
 
     all_structures=[]
     trials_list=[]
+
+    all_performance=dr_datacube.get_lf(name='performance', session_type = None, with_behavior_filter = False,).collect().to_pandas()
+    all_trials=dr_datacube.get_lf(name='trials', session_type = None, with_behavior_filter = False,).collect().to_pandas()
 
     # #for each unique session
     for ss,session_id in enumerate(session_list):
@@ -3206,14 +3208,17 @@ def average_predict_proba_by_structure_grouping(
 def correlate_predict_proba_across_structures(
     data_table,
     session_table,
-    all_trials_table,
+    session_list,
     sel_time_bin,
+    sel_time_aligned_to,
     sel_unit_subsample_size,
     correction='flip_aud',
     excl_instruction_trials=True,
     include_spontaneous=True,
     spont_correction='subtract_mean',
 ):
+
+    all_trials_table=dr_datacube.get_lf(name='trials', session_type = None, with_behavior_filter = False,).collect()
 
     data_table['bin_center']=data_table['bin_center'].round(3)
 
@@ -3244,7 +3249,7 @@ def correlate_predict_proba_across_structures(
             'p_task_decision_function':[],
         }
 
-    for sel_session in dr_session_list:
+    for sel_session in session_list:
 
         if len(data_table.query(f'session_id=="{sel_session}"'))==0:
             print(f'no data for session {sel_session}; skipping')
@@ -3305,7 +3310,7 @@ def correlate_predict_proba_across_structures(
 
         
         for sel_structure in session_structures:
-            structure_results=decoding_utils.get_session_structure_results(data_table, sel_session, sel_structure, sel_unit_subsample_size, sel_time_aligned_to)
+            structure_results=get_session_structure_results(data_table, sel_session, sel_structure, sel_unit_subsample_size, sel_time_aligned_to)
             structure_results['bin_center']=structure_results['bin_center'].round(3)
             
             #get task predict proba and correct it
@@ -3327,13 +3332,13 @@ def correlate_predict_proba_across_structures(
             corrected_decision_function = []
 
             if correction=='flip_aud':
-                corrected_predict_proba=decoding_utils.flip_auditory_blocks(predict_proba, temp_combined_trials['block_index'], 
+                corrected_predict_proba=flip_auditory_blocks(predict_proba, temp_combined_trials['block_index'], 
                                                             temp_combined_trials['is_vis_rewarded'], 'predict_proba')
-                corrected_decision_function=decoding_utils.flip_auditory_blocks(decision_function, temp_combined_trials['block_index'], 
+                corrected_decision_function=flip_auditory_blocks(decision_function, temp_combined_trials['block_index'], 
                                                             temp_combined_trials['is_vis_rewarded'], 'decision_function')
             elif correction=='subtract_mean':
-                corrected_predict_proba=decoding_utils.subtract_blockwise_mean(predict_proba, temp_combined_trials['block_index'])
-                corrected_decision_function=decoding_utils.subtract_blockwise_mean(decision_function, temp_combined_trials['block_index'])
+                corrected_predict_proba=subtract_blockwise_mean(predict_proba, temp_combined_trials['block_index'])
+                corrected_decision_function=subtract_blockwise_mean(decision_function, temp_combined_trials['block_index'])
             elif correction=='none':
                 corrected_predict_proba=predict_proba
                 corrected_decision_function=decision_function
@@ -3355,8 +3360,8 @@ def correlate_predict_proba_across_structures(
                 decision_function_spont=structure_results.query(f'bin_center==({sel_time_bin})')['decision_function_spont'].values[0]
 
                 if spont_correction == 'subtract_mean':
-                    corrected_predict_proba_spont=decoding_utils.subtract_blockwise_mean(predict_proba_spont, session_structure_spont_trials['block_index'])
-                    corrected_decision_function_spont=decoding_utils.subtract_blockwise_mean(decision_function_spont, session_structure_spont_trials['block_index'])
+                    corrected_predict_proba_spont=subtract_blockwise_mean(predict_proba_spont, session_structure_spont_trials['block_index'])
+                    corrected_decision_function_spont=subtract_blockwise_mean(decision_function_spont, session_structure_spont_trials['block_index'])
                 elif spont_correction == 'none':
                     corrected_predict_proba_spont=predict_proba_spont
                     corrected_decision_function_spont=decision_function_spont
