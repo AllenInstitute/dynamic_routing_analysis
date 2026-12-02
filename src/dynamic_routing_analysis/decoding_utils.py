@@ -3019,6 +3019,31 @@ def group_structures(frame: polars._typing.FrameType, keep_originals=True) -> po
     )
     return frame
 
+#simplified structure grouping for correlations
+def get_simplified_structure_grouping() -> dict:
+    simplified_structure_grouping = {
+        'VIS': ['VISp', 'VISa', 'VISal', 'VISam', 'VISl', 'VISli', 'VISp', 'VISpl', 'VISpm', 'VISpor'],
+        'AUD': ['AUDp', 'AUDv', 'AUDd', 'AUDpo'],
+        'AI': ['AIp', 'AIv', 'AId', 'GU', 'VISC'],
+        'RSP': ['RSPagl', 'RSPd', 'RSPv'],
+        'HPF': ['CA1', 'CA2', 'CA3', 'DG', 'ENTl', 'ENTm', 'PAR', 'POST', 'PRE', 'SUB', 'ProS'],
+        'OLF': ['OLF','AON','AOB','MOB','TT','DP','PIR'],
+        'THALsm': ['VAL','VM','VPL','VPLpc','VPM','MGd','MGv','MGm','LGd'],
+        'THALpm': ['LP','PO','POL','SGN','Eth', #
+                'AV','AMd','AMv','AD','IAM','IAD','LD', #
+                'IMD','MD','SMT','PR', #
+                'PVT','PT','RE','Xi', #
+                'RH','PCN','CM','CL','PF','PIL', #
+                'RT', #
+                'IGL','IntG','LGv','SubG', #
+                'MH','LH' #
+                ],
+        'AMY': ['BLAp','CEAm'],
+        'BG': ['GP','GPe','GPi','SNr','SNc','VTA'],
+        'LS': ['LSc','LSr','LSv'],
+    }
+    return simplified_structure_grouping
+
 def repeat_multi_probe_areas(frame: polars._typing.FrameType) -> polars._typing.FrameType:
     """"If an area is recorded on multiple probes, transform the dataframe so it has rows for each
     probe and a row for both probes combined ('electrode_group_names': List[String])"""
@@ -3041,6 +3066,386 @@ def repeat_multi_probe_areas(frame: polars._typing.FrameType) -> polars._typing.
         )
         .drop('electrode_group_name')
     )
+
+def average_predict_proba_by_structure_grouping(
+        sel_bin_center,
+        session_list,
+        include_spont=False, 
+        use_first_spont_epoch_only=True,
+        predict_proba_pd=None, 
+        predict_proba_spont_pd=None,
+        simplified_structure_grouping=None
+        ):
+
+    new_predict_proba_pd = []
+
+    #round bin_center to 3 decimal places to avoid floating point issues
+    predict_proba_pd['bin_center']=predict_proba_pd['bin_center'].round(3)
+
+    all_trials=pl.scan_parquet('s3://aind-scratch-data/dynamic-routing/cache/nwb_components/v0.0.301/consolidated/trials.parquet').collect().to_pandas()
+
+    #loop through each session
+    for sel_session in session_list:
+        print(f'Processing session {sel_session}')
+
+        session_trials=all_trials.query('session_id==@sel_session')
+        
+        #get the table for the session
+        predict_proba_pd_session=predict_proba_pd.query(f'session_id=="{sel_session}" and bin_center=={sel_bin_center}').reset_index(drop=True)
+        
+        if include_spont:
+            if predict_proba_spont_pd is None:
+                print(f'No spontaneous data provided; must provide predict_proba_spont_pd if include_spont is True')
+                break
+            
+            predict_proba_spont_pd_session=predict_proba_spont_pd.query(f'session_id=="{sel_session}" and bin_center=={sel_bin_center}').reset_index(drop=True)
+        
+            if len(predict_proba_spont_pd_session)==0:
+                print(f'no spontaneous data found for session {sel_session}; skipping')
+                continue
+
+            #option to limit to using only the first spont epoch for correlations
+            if use_first_spont_epoch_only:
+                for rr,row in predict_proba_spont_pd_session.iterrows():
+                    spont_epoch_name=row['spont_epoch_name']
+                    spont_block_change_inds=np.where(np.diff(spont_epoch_name=='Spontaneous'))[0]+1
+                    
+                    if len(spont_epoch_name)>len(row['trial_index']):
+                        spont_epoch_name=row['spont_epoch_name'][:len(row['trial_index'])]
+
+                    first_spont_block_inds=np.where(
+                        (spont_epoch_name=='Spontaneous')
+                        & (row['trial_index']<=spont_block_change_inds[0])
+                    )[0]
+
+                    predict_proba_spont_pd_session.at[rr,'decision_function_spont']=np.array(row['decision_function_spont'])[first_spont_block_inds]
+                    predict_proba_spont_pd_session.at[rr,'predict_proba_spont']=np.array(row['predict_proba_spont'])[first_spont_block_inds]
+                    predict_proba_spont_pd_session.at[rr,'trial_index']=np.array(row['trial_index'])[first_spont_block_inds]
+                    predict_proba_spont_pd_session.at[rr,'spont_trial_times']=np.array(row['spont_trial_times'])[first_spont_block_inds]
+                    predict_proba_spont_pd_session.at[rr,'spont_epoch_name']=np.array(row['spont_epoch_name'])[first_spont_block_inds]
+                    predict_proba_spont_pd_session.at[rr,'spont_trial_is_rewarded']=np.array(row['spont_trial_is_rewarded'])[first_spont_block_inds]
+
+
+            predict_proba_pd_session=pd.merge(
+                predict_proba_pd_session, predict_proba_spont_pd_session, 
+                on=['session_id','structure','unit_subsample_size','bin_center','time_aligned_to'],
+                suffixes=['','_spont'])
+            
+            spont_is_pre_task=predict_proba_pd_session['spont_trial_times'].iloc[0]<session_trials['start_time'].iloc[0]
+
+            predict_proba_pd_session['spont_is_pre_task']=[spont_is_pre_task]*len(predict_proba_pd_session)
+
+        #loop through each structure in the simplified_structure_grouping
+        for new_structure, old_structures in simplified_structure_grouping.items():
+            if len(old_structures) > 1:
+                #get the rows for the old structures
+                old_structure_rows = predict_proba_pd_session.query(f'structure in {old_structures}')
+
+                #check if length of predict_proba for each rows match
+                if old_structure_rows['predict_proba'].apply(len).nunique() > 1:
+                    print(f'Warning: predict_proba lengths do not match for session {sel_session} and structures {old_structures}. Skipping...')
+                    continue
+
+                if not old_structure_rows.empty:
+                    if include_spont:
+                        new_structure_row = {
+                            'session_id': sel_session,
+                            'structure': new_structure,
+                            'unit_subsample_size': old_structure_rows['unit_subsample_size'].iloc[0],
+                            'bin_center': old_structure_rows['bin_center'].iloc[0],
+                            'time_aligned_to': old_structure_rows['time_aligned_to'].iloc[0],
+                            'balanced_accuracy_test': old_structure_rows['balanced_accuracy_test'].mean(),
+                            'predict_proba': [old_structure_rows['predict_proba'].mean()],
+                            'decision_function' : [old_structure_rows['decision_function'].mean()],
+                            'trial_index': [old_structure_rows['trial_index'].iloc[0]],
+                            'is_vis_rewarded': [old_structure_rows['is_vis_rewarded'].iloc[0]],
+                            'stim_name': [old_structure_rows['stim_name'].iloc[0]],
+                            'is_response': [old_structure_rows['is_response'].iloc[0]],
+                            'predict_proba_spont': [old_structure_rows['predict_proba_spont'].mean()],
+                            'decision_function_spont': [old_structure_rows['decision_function_spont'].mean()],
+                            'spont_trial_times': [old_structure_rows['spont_trial_times'].iloc[0]],
+                            'spont_epoch_name': [old_structure_rows['spont_epoch_name'].iloc[0]],
+                            'spont_trial_is_rewarded': [old_structure_rows['spont_trial_is_rewarded'].iloc[0]],
+                            'trial_index_spont': [old_structure_rows['trial_index_spont'].iloc[0]],
+                            'spont_is_pre_task': [old_structure_rows['spont_is_pre_task'].iloc[0]]
+                        }
+                    else:
+                        new_structure_row = {
+                            'session_id': sel_session,
+                            'structure': new_structure,
+                            'unit_subsample_size': old_structure_rows['unit_subsample_size'].iloc[0],
+                            'bin_center': old_structure_rows['bin_center'].iloc[0],
+                            'time_aligned_to': old_structure_rows['time_aligned_to'].iloc[0],
+                            'balanced_accuracy_test': old_structure_rows['balanced_accuracy_test'].mean(),
+                            'predict_proba': [old_structure_rows['predict_proba'].mean()],
+                            'decision_function' : [old_structure_rows['decision_function'].mean()],
+                            'trial_index': [old_structure_rows['trial_index'].iloc[0]],
+                            'is_vis_rewarded': [old_structure_rows['is_vis_rewarded'].iloc[0]],
+                            'stim_name': [old_structure_rows['stim_name'].iloc[0]],
+                            'is_response': [old_structure_rows['is_response'].iloc[0]],
+                        }
+
+                    predict_proba_pd_session = pd.concat([predict_proba_pd_session, pd.DataFrame(new_structure_row)], axis=0, ignore_index=True)
+                    
+                    #drop the old structure rows from the new_predict_proba_pd
+                    predict_proba_pd_session = predict_proba_pd_session.query(f'structure not in {old_structures}')
+
+            else:
+                #if only one old structure, just rename it to the new structure
+                predict_proba_pd_session.loc[predict_proba_pd_session['session_id'] == sel_session, 'structure'] = old_structures[0]
+
+        #update the new_predict_proba_pd with the session results
+        # new_predict_proba_pd = pd.concat([new_predict_proba_pd, predict_proba_pd_session], axis=0, ignore_index=True)
+        new_predict_proba_pd.append(predict_proba_pd_session)
+        
+    new_predict_proba_pd = pd.concat(new_predict_proba_pd, axis=0, ignore_index=True)
+
+    return new_predict_proba_pd
+
+# get predict proba from each structure in this session (at selected time bin), correct it, append to the trials table, correlate across structures
+def correlate_predict_proba_across_structures(
+    data_table,
+    session_table,
+    all_trials_table,
+    sel_time_bin,
+    sel_unit_subsample_size,
+    correction='flip_aud',
+    excl_instruction_trials=True,
+    include_spontaneous=True,
+    spont_correction='subtract_mean',
+):
+
+    data_table['bin_center']=data_table['bin_center'].round(3)
+
+    if include_spontaneous:
+        predict_proba_corr_dict={
+            'session_id':[],
+            'time_bin':[],
+            'structure_0':[],
+            'structure_1':[],
+            'r_task_predict_proba':[],
+            'p_task_predict_proba':[],
+            'r_task_decision_function':[],
+            'p_task_decision_function':[],
+            'r_spont_predict_proba':[],
+            'p_spont_predict_proba':[],
+            'r_spont_decision_function':[],
+            'p_spont_decision_function':[],
+        }
+    else:
+        predict_proba_corr_dict={
+            'session_id':[],
+            'time_bin':[],
+            'structure_0':[],
+            'structure_1':[],
+            'r_task_predict_proba':[],
+            'p_task_predict_proba':[],
+            'r_task_decision_function':[],
+            'p_task_decision_function':[],
+        }
+
+    for sel_session in dr_session_list:
+
+        if len(data_table.query(f'session_id=="{sel_session}"'))==0:
+            print(f'no data for session {sel_session}; skipping')
+            continue
+
+        session_structures=data_table.query(f'session_id=="{sel_session}"')['structure'].unique()
+        session_trials=all_trials_table.filter(pl.col('session_id').eq(sel_session)).sort('trial_index')
+
+        if (
+            session_trials['block_index'].n_unique() == 1
+            and not (
+                session_table.filter(
+                    pl.col('session_id') == session_trials['session_id'][0], 
+                    pl.col('is_templeton'),
+                )
+            ).is_empty()
+        ):
+            print(f'Adding dummy context labels for Templeton session {sel_session}')
+            session_trials = (
+                session_trials
+                .with_columns(
+                    pl.col('start_time').sub(pl.col('start_time').min().over('session_id')).truediv(10*60).floor().clip(0, 5).alias('block_index')
+                    # short 7th block will sometimes be present: merge into 6th with clip
+                )
+                .with_columns(
+                    pl.when(pl.col('block_index').mod(2).eq(random.choice([0, 1])))
+                    .then(pl.lit('vis'))
+                    .otherwise(pl.lit('aud'))
+                    .alias('rewarded_modality')
+                )
+                .sort('trial_index')
+            )
+
+        session_trials = session_trials.to_pandas()
+
+        if include_spontaneous:
+            #spontaneous trials table
+            spont_trial_index=data_table.query(f'session_id=="{sel_session}"')['trial_index_spont'].iloc[0]
+            spont_times=data_table.query(f'session_id=="{sel_session}"')['spont_trial_times'].iloc[0]
+            spont_epoch_names=data_table.query(f'session_id=="{sel_session}"')['spont_epoch_name'].iloc[0]
+            spont_block_indices=[0]
+            spont_block=0
+            for tt in range(1,len(spont_times)):
+                if spont_epoch_names[tt]!=spont_epoch_names[tt-1]:
+                    spont_block+=1
+                elif spont_times[tt]-spont_times[tt-1]>60.0: #if gap >60s, new block
+                    spont_block+=1
+                spont_block_indices.append(spont_block)
+            spont_block_indices=np.array(spont_block_indices)
+
+            session_spont_trials=pd.DataFrame({
+                'session_id':[sel_session]*len(spont_trial_index),
+                'start_time':spont_times[:len(spont_trial_index)],
+                'block_index':spont_block_indices[:len(spont_trial_index)],
+                'epoch_names':spont_epoch_names[:len(spont_trial_index)],
+                'trial_index':spont_trial_index,
+            })
+
+        
+        for sel_structure in session_structures:
+            structure_results=decoding_utils.get_session_structure_results(data_table, sel_session, sel_structure, sel_unit_subsample_size, sel_time_aligned_to)
+            structure_results['bin_center']=structure_results['bin_center'].round(3)
+            
+            #get task predict proba and correct it
+            predict_proba=structure_results.query(f'bin_center==({sel_time_bin})')['predict_proba'].values[0]
+            decision_function=structure_results.query(f'bin_center==({sel_time_bin})')['decision_function'].values[0]
+
+            #limit trial indices; assumes all results use the same trials
+            trial_indices=structure_results.query(f'bin_center==({sel_time_bin})')['trial_index'].values[0]
+            session_structure_trials=session_trials.query('trial_index in @trial_indices').sort_values(by='trial_index')
+
+            if len(predict_proba)!=len(session_structure_trials):
+                print(f"Skipping {sel_session}, {sel_structure} due to mismatch in number of trials between trials and predict_proba")
+                predict_proba=np.array([np.nan]*len(session_structure_trials))
+
+            temp_combined_trials=session_structure_trials.copy()
+            temp_combined_trials['predict_proba']=predict_proba
+
+            corrected_predict_proba = []
+            corrected_decision_function = []
+
+            if correction=='flip_aud':
+                corrected_predict_proba=decoding_utils.flip_auditory_blocks(predict_proba, temp_combined_trials['block_index'], 
+                                                            temp_combined_trials['is_vis_rewarded'], 'predict_proba')
+                corrected_decision_function=decoding_utils.flip_auditory_blocks(decision_function, temp_combined_trials['block_index'], 
+                                                            temp_combined_trials['is_vis_rewarded'], 'decision_function')
+            elif correction=='subtract_mean':
+                corrected_predict_proba=decoding_utils.subtract_blockwise_mean(predict_proba, temp_combined_trials['block_index'])
+                corrected_decision_function=decoding_utils.subtract_blockwise_mean(decision_function, temp_combined_trials['block_index'])
+            elif correction=='none':
+                corrected_predict_proba=predict_proba
+                corrected_decision_function=decision_function
+
+            session_structure_trials[f'{sel_structure}_predict_proba']=corrected_predict_proba
+            session_structure_trials[f'{sel_structure}_decision_function']=corrected_decision_function
+
+            session_trials=session_trials.merge(
+                session_structure_trials[['trial_index', f'{sel_structure}_predict_proba', f'{sel_structure}_decision_function']],
+                on='trial_index',
+                how='left',
+            )
+
+            if include_spontaneous:
+                #get spontaneous predict proba and correct it
+                session_structure_spont_trials=session_spont_trials.copy()
+                
+                predict_proba_spont=structure_results.query(f'bin_center==({sel_time_bin})')['predict_proba_spont'].values[0]
+                decision_function_spont=structure_results.query(f'bin_center==({sel_time_bin})')['decision_function_spont'].values[0]
+
+                if spont_correction == 'subtract_mean':
+                    corrected_predict_proba_spont=decoding_utils.subtract_blockwise_mean(predict_proba_spont, session_structure_spont_trials['block_index'])
+                    corrected_decision_function_spont=decoding_utils.subtract_blockwise_mean(decision_function_spont, session_structure_spont_trials['block_index'])
+                elif spont_correction == 'none':
+                    corrected_predict_proba_spont=predict_proba_spont
+                    corrected_decision_function_spont=decision_function_spont
+
+                session_structure_spont_trials[f'{sel_structure}_predict_proba']=corrected_predict_proba_spont
+                session_structure_spont_trials[f'{sel_structure}_decision_function']=corrected_decision_function_spont
+
+                session_spont_trials=session_spont_trials.merge(
+                    session_structure_spont_trials[['trial_index', f'{sel_structure}_predict_proba', f'{sel_structure}_decision_function']],
+                    on='trial_index',
+                    how='left',
+                )
+
+        # add a "behavior" column
+        # -1 for response to non-rewarded target
+        # 1 for no response to non-rewarded target
+        # 0 for other stimuli
+        session_trials['choice_predict_proba']=np.nan
+        #false alarms
+        session_trials.loc[
+            (session_trials['is_response']==True) & (session_trials['stim_name']=='vis1') & (session_trials['rewarded_modality']=='aud')|
+            (session_trials['is_response']==True) & (session_trials['stim_name']=='sound1') & (session_trials['rewarded_modality']=='vis')
+            ,'choice_predict_proba']=-1
+        #correct rejects
+        session_trials.loc[
+            (session_trials['is_response']==False) & (session_trials['stim_name']=='vis1') & (session_trials['rewarded_modality']=='aud')|
+            (session_trials['is_response']==False) & (session_trials['stim_name']=='sound1') & (session_trials['rewarded_modality']=='vis')
+            ,'choice_predict_proba']=1
+        #hits
+        session_trials.loc[
+            (session_trials['is_response']==True) & (session_trials['stim_name']=='vis1') & (session_trials['rewarded_modality']=='vis')|
+            (session_trials['is_response']==True) & (session_trials['stim_name']=='sound1') & (session_trials['rewarded_modality']=='aud')
+            ,'choice_predict_proba']=1
+        #misses
+        session_trials.loc[
+            (session_trials['is_response']==False) & (session_trials['stim_name']=='vis1') & (session_trials['rewarded_modality']=='vis')|
+            (session_trials['is_response']==False) & (session_trials['stim_name']=='sound1') & (session_trials['rewarded_modality']=='aud')
+            ,'choice_predict_proba']=-1
+
+        session_trials['choice_decision_function']=session_trials['choice_predict_proba']
+
+        if excl_instruction_trials:
+            session_trials=session_trials.query('~is_instruction').reset_index(drop=True)
+
+        for col0 in session_trials.filter(like='predict_proba').columns:
+            for col1 in session_trials.filter(like='predict_proba').columns:
+                if col0!=col1:
+                    notnanidx=~np.isnan(session_trials[col0])&~np.isnan(session_trials[col1])
+                    if sum(notnanidx)==0:
+                        r=np.nan
+                        p=np.nan
+                    else:
+                        r_task_predict_proba,p_task_predict_proba=stats.pearsonr(
+                            session_trials[col0][notnanidx], session_trials[col1][notnanidx])
+                        r_task_decision_function,p_task_decision_function=stats.pearsonr(
+                            session_trials[col0.replace('predict_proba','decision_function')][notnanidx], 
+                            session_trials[col1.replace('predict_proba','decision_function')][notnanidx])
+
+                        if include_spontaneous:
+                            if 'choice' not in col0 and 'choice' not in col1 and 'belief' not in col0 and 'belief' not in col1:
+                                r_spont_predict_proba,p_spont_predict_proba=stats.pearsonr(
+                                    session_spont_trials[col0][notnanidx], session_spont_trials[col1][notnanidx])
+                                r_spont_decision_function,p_spont_decision_function=stats.pearsonr(
+                                    session_spont_trials[col0.replace('predict_proba','decision_function')][notnanidx], 
+                                    session_spont_trials[col1.replace('predict_proba','decision_function')][notnanidx])
+                            else:
+                                r_spont_predict_proba=np.nan
+                                p_spont_predict_proba=np.nan
+                                r_spont_decision_function=np.nan
+                                p_spont_decision_function=np.nan
+
+                    # print(f"{col0} vs {col1}: r={r:.3f}, p={p:.3e}")
+                    predict_proba_corr_dict['session_id'].append(sel_session)
+                    predict_proba_corr_dict['time_bin'].append(sel_time_bin)
+                    predict_proba_corr_dict['structure_0'].append(col0.replace('_predict_proba',''))
+                    predict_proba_corr_dict['structure_1'].append(col1.replace('_predict_proba',''))
+                    predict_proba_corr_dict['r_task_predict_proba'].append(r_task_predict_proba)
+                    predict_proba_corr_dict['p_task_predict_proba'].append(p_task_predict_proba)
+                    predict_proba_corr_dict['r_task_decision_function'].append(r_task_decision_function)
+                    predict_proba_corr_dict['p_task_decision_function'].append(p_task_decision_function)
+
+                    if include_spontaneous:
+                        predict_proba_corr_dict['r_spont_predict_proba'].append(r_spont_predict_proba)
+                        predict_proba_corr_dict['p_spont_predict_proba'].append(p_spont_predict_proba)
+                        predict_proba_corr_dict['r_spont_decision_function'].append(r_spont_decision_function)
+                        predict_proba_corr_dict['p_spont_decision_function'].append(p_spont_decision_function)
+
+    predict_proba_corr_df=pd.DataFrame(predict_proba_corr_dict)
+    return predict_proba_corr_df
 
 def decode_context_with_linear_shift(
     session_ids: str | Iterable[str],
