@@ -58,6 +58,9 @@ def main():
     if params.override_params_json:
         logger.info(f"Overriding parameters with {params.override_params_json}")
         params = Params(**json.loads(params.override_params_json))
+
+    if params.set_datacube_version:
+        dr_datacube.config.version(datacube_version=params.set_datacube_version)
         
     if params.test:
         params = Params(

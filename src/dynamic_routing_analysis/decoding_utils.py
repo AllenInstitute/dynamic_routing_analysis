@@ -92,6 +92,8 @@ class Params(pydantic_settings.BaseSettings):
     """If provided, only process this structure. Otherwise, process all structures that match the filtering criteria"""
     run_id: str = pydantic.Field(datetime.datetime.now().strftime("%Y%m%d_%H%M%S")) # created at runtime: same for all Params instances
     """A unique string that should be attached to all decoding runs in the same batch"""
+    set_datacube_version: str | None = pydantic.Field(None, exclude=True, repr=True)
+    """If provided, set the datacube version to use for this decoding run. Otherwise, defaults to latest"""
     skip_existing: bool = pydantic.Field(True, exclude=True, repr=True)
     test: bool = pydantic.Field(False, exclude=True)
     logging_level: str | int = pydantic.Field('INFO', exclude=True)
