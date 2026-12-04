@@ -8,6 +8,8 @@ os.environ['TOKIO_WORKER_THREADS'] = '1'
 os.environ['OPENBLAS_NUM_THREADS'] = '1' 
 os.environ['RAYON_NUM_THREADS'] = '1'
 
+#temp fix for lazynwb bug
+os.environ["LAZYNWB_DISABLE_CACHE"] = "1"
 
 # stdlib imports --------------------------------------------------- #
 import json
