@@ -78,7 +78,7 @@ commit = true
 commit_args = "-a"
 message = "Bump version: {current_version} → {new_version} [skip actions]"
 pre_commit_hooks = [
-    "uv lock --upgrade-package lazynwb",
+    "uv lock --upgrade-package lazynwb>=1.0.0",
     "git-changelog -o CHANGELOG.md",
     "uv build",
     "uv publish",
