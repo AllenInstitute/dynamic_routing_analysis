@@ -60,7 +60,7 @@ def main():
         params = Params(**json.loads(params.override_params_json))
 
     if params.set_datacube_version:
-        dr_datacube.config.version(datacube_version=params.set_datacube_version)
+        dr_datacube.config.version = f"v{params.set_datacube_version.removeprefix('v')}"
         
     if params.test:
         params = Params(
