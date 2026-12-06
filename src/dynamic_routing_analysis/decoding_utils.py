@@ -15,6 +15,7 @@ import multiprocessing
 import os
 import random
 import uuid
+import warnings
 from collections.abc import Iterable, Sequence
 from typing import Annotated, Literal
 
@@ -34,6 +35,7 @@ import pydantic_settings
 import pydantic_settings.sources
 import tqdm
 import upath
+from scipy import stats
 from sklearn.metrics import balanced_accuracy_score
 from sklearn.model_selection import StratifiedKFold
 from sklearn.preprocessing import RobustScaler, StandardScaler
@@ -90,6 +92,8 @@ class Params(pydantic_settings.BaseSettings):
     """If provided, only process this structure. Otherwise, process all structures that match the filtering criteria"""
     run_id: str = pydantic.Field(datetime.datetime.now().strftime("%Y%m%d_%H%M%S")) # created at runtime: same for all Params instances
     """A unique string that should be attached to all decoding runs in the same batch"""
+    set_datacube_version: str | None = pydantic.Field(None, exclude=True, repr=True)
+    """If provided, set the datacube version to use for this decoding run. Otherwise, defaults to latest"""
     skip_existing: bool = pydantic.Field(True, exclude=True, repr=True)
     test: bool = pydantic.Field(False, exclude=True)
     logging_level: str | int = pydantic.Field('INFO', exclude=True)
@@ -462,15 +466,194 @@ class Params(pydantic_settings.BaseSettings):
 # end of run params ------------------------------------------------ #
 
 
-def _cross_temporal_fold_accuracy(train_win: dict, test_win: dict) -> list[float]:
+_CROSS_TEMPORAL_NULL_COLUMNS = frozenset({
+    'labels',
+    'train_set_indices',
+    'train_trials',
+    'test_set_indices',
+    'test_trials',
+    'trial_indices',
+    'unit_ids',
+    'coefs',
+    'coef_crossval_indices',
+    'coefs_all',
+})
+"""Per-window list columns that are identical for every off-diagonal (is_cross_temporal) row
+sharing a train window. They are set to null in those rows to avoid materializing
+n_windows**2 copies when building the results table: recover them by joining to the
+diagonal row on (session_id, structure, repeat_idx, train_test_split_label, train_time_aligned_to, train_bin_center)."""
+
+
+def _cross_temporal_template(result: dict) -> dict:
+    """Copy of a diagonal result row with per-window and per-trial columns nulled, used as the
+    base for off-diagonal cross-temporal rows."""
+    return {
+        k: None if (
+            k in _CROSS_TEMPORAL_NULL_COLUMNS
+            or k.startswith('predict_proba')
+            or k.startswith('decision_function')
+        ) else v
+        for k, v in result.items()
+    }
+
+
+def _get_obs_intervals(unit_ids: Sequence[str]) -> dict[str, np.ndarray]:
+    """Map unit_id -> (n_intervals, 2) array of observed [start, stop] times."""
+    units_df = (
+        datacube_utils.get_lf('unit_metrics', nwb=False)
+        .filter(pl.col('unit_id').is_in(list(unit_ids)))
+        .select('unit_id', 'obs_intervals')
+        .unique('unit_id')
+        .collect()
+    )
+    unit_id_to_obs_intervals = {}
+    for unit_id, obs_intervals in zip(units_df['unit_id'].to_list(), units_df['obs_intervals'].to_list()):
+        if obs_intervals is None:
+            obs_intervals = []
+        # nulls become NaN, which never fail the observed check below (same as polars null semantics)
+        unit_id_to_obs_intervals[unit_id] = np.array(obs_intervals, dtype=np.float64).reshape(-1, 2)
+    return unit_id_to_obs_intervals
+
+
+def _is_observed(obs_intervals: np.ndarray | None, start_times: np.ndarray, stop_times: np.ndarray) -> np.ndarray:
+    """True for each [start, stop] interval that lies entirely within at least one observed interval.
+    Matches `utils.insert_is_observed`: a unit with no obs_intervals is considered always observed."""
+    if obs_intervals is None or len(obs_intervals) == 0:
+        return np.ones(len(start_times), dtype=bool)
+    not_observed = (
+        (obs_intervals[:, 0][None, :] > start_times[:, None])
+        | (obs_intervals[:, 1][None, :] < stop_times[:, None])
+    )
+    return (~not_observed).any(axis=1)
+
+
+def _get_binned_spike_counts(
+    trials: pl.DataFrame,
+    unit_ids: Sequence[str],
+    event_column_name: str,
+    windows: Sequence[tuple[float, float]],
+    unit_chunk_size: int = 200,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Count spikes for every unit, trial and window in a single pass over each unit's spike times.
+
+    Replaces calling `utils.get_per_trial_spike_times` once per window: spike times are read once
+    (in chunks of `unit_chunk_size` units to cap peak memory) and all windows are counted together.
+
+    Counts spikes in [event + window_start, event + window_stop) - same convention as
+    `utils.get_per_trial_spike_times`. Trials with a null event time are dropped, as are trials
+    in which any of the units was not observed (see `utils.insert_is_observed`).
+
+    Returns
+    -------
+    trial_index : (n_trials,) array of trial_index values, ascending
+    counts : (n_windows, n_trials, n_units) uint16 array; units in the order given by `unit_ids`
+    """
+    unit_ids = list(unit_ids)
+    if not unit_ids:
+        raise ValueError('unit_ids must be a non-empty iterable')
+    trials = trials.filter(pl.col(event_column_name).is_not_null()).sort('trial_index')
+    event_times = trials[event_column_name].to_numpy().astype(np.float64)
+    trial_start_times = trials['start_time'].to_numpy().astype(np.float64)
+    trial_stop_times = trials['stop_time'].to_numpy().astype(np.float64)
+    window_starts = np.array([w[0] for w in windows], dtype=np.float64)
+    window_stops = np.array([w[1] for w in windows], dtype=np.float64)
+    interval_starts = event_times[:, None] + window_starts[None, :] # (n_trials, n_windows)
+    interval_stops = event_times[:, None] + window_stops[None, :]
+
+    max_count = np.iinfo(np.uint16).max
+    counts = np.empty((len(windows), len(trials), len(unit_ids)), dtype=np.uint16)
+    is_observed = np.empty((len(trials), len(unit_ids)), dtype=bool)
+    unit_id_to_obs_intervals = _get_obs_intervals(unit_ids)
+
+    for chunk_start in range(0, len(unit_ids), unit_chunk_size):
+        chunk_unit_ids = unit_ids[chunk_start: chunk_start + unit_chunk_size]
+        unit_id_to_spike_times = utils.get_spike_times(chunk_unit_ids)
+        for unit_idx, unit_id in enumerate(chunk_unit_ids, start=chunk_start):
+            spike_times = np.asarray(unit_id_to_spike_times.pop(unit_id), dtype=np.float64)
+            unit_counts = (
+                np.searchsorted(spike_times, interval_stops)
+                - np.searchsorted(spike_times, interval_starts)
+            )
+            if unit_counts.size and unit_counts.max() > max_count:
+                raise ValueError(f"Spike count exceeds uint16 range for {unit_id}")
+            counts[:, :, unit_idx] = unit_counts.T
+            is_observed[:, unit_idx] = _is_observed(
+                unit_id_to_obs_intervals.get(unit_id), trial_start_times, trial_stop_times,
+            )
+        del unit_id_to_spike_times
+
+    keep = is_observed.all(axis=1)
+    n_partial = int((is_observed.any(axis=1) & ~keep).sum())
+    if n_partial:
+        logger.warning(
+            f"{n_partial} trials observed for only a subset of {len(unit_ids)} units: excluding these trials"
+        )
+    trial_index = trials['trial_index'].to_numpy()
+    if not keep.all():
+        trial_index = trial_index[keep]
+        counts = counts[:, keep, :]
+    return trial_index, counts
+
+
+def _spike_counts_df_to_array(
+    spike_counts_df: pl.DataFrame,
+    value_column: str = 'n_spikes_window',
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Convert a long table (one row per trial x unit) to a (n_trials, n_units) array, with
+    trials and units in ascending order. Returns (trial_index, unit_ids, array)."""
+    spike_counts_df = spike_counts_df.sort('trial_index', 'unit_id')
+    trial_index = spike_counts_df['trial_index'].unique(maintain_order=True).to_numpy()
+    unit_ids = spike_counts_df['unit_id'].unique().sort().to_numpy()
+    if len(spike_counts_df) != len(trial_index) * len(unit_ids):
+        raise ValueError(
+            f"Spike counts table is not complete: {len(spike_counts_df)=} rows for {len(trial_index)} trials x {len(unit_ids)} units"
+        )
+    array = spike_counts_df[value_column].to_numpy().reshape(len(trial_index), len(unit_ids))
+    return trial_index, unit_ids, array
+
+
+def _positive_class(label_names: np.ndarray, label_to_decode: str, labels_as_index: bool):
+    """The class whose predict_proba column is saved for `label_to_decode` (same choice as the
+    per-window results), as the value it takes in decoder_helper's `labels`. None when there is
+    no single positive class (e.g. decoding 4 stimuli)."""
+    label_names = np.asarray(label_names)
+    if label_to_decode in ('rewarded_modality', 'context_appropriate_for_response'):
+        positive = 'vis'
+    elif label_to_decode in ('is_response', 'is_target', 'is_rewarded'):
+        positive = True
+    elif label_to_decode == 'stim_name' and len(label_names) == 2:
+        positive = 'vis1' if 'vis1' in label_names else 'sound1'
+    else:
+        return None
+    idx = np.flatnonzero(label_names == positive)
+    if len(idx) == 0:
+        return None
+    return int(idx[0]) if labels_as_index else label_names[idx[0]]
+
+
+def _cross_temporal_fold_accuracy(
+    train_win: dict,
+    test_win: dict,
+    return_trial_predictions: bool = False,
+) -> tuple[list[float], np.ndarray | None, np.ndarray | None]:
     """Apply each of train_win's cross-validated fold models to test_win's data at the
-    matched held-out test trials (aligned by trial_index), returning per-fold balanced accuracy."""
+    matched held-out test trials (aligned by trial_index).
+
+    Returns (per-fold balanced accuracy, predict_proba, decision_function). The trial-level
+    predictions are only computed if `return_trial_predictions`: one value per trial of the
+    train window (in train_win['trial_index'] order, matching the diagonal row's trial_indices),
+    averaged over the folds in which the trial was held out, and NaN for trials missing from
+    test_win. predict_proba is for train_win['positive_class']; either output is None when it
+    has no single column (no positive class, or a multi-class decision function)."""
     scaler = train_win['scaler']
     test_array = test_win['array']
     test_pos_by_tidx = {int(t): i for i, t in enumerate(test_win['trial_index'])}
     train_trial_index = train_win['trial_index']
     train_labels = np.asarray(train_win['labels'])
+    positive_class = train_win.get('positive_class')
     fold_acc: list[float] = []
+    fold_proba: list[np.ndarray] = []
+    fold_decision: list[np.ndarray] = []
     for clf_fold, test_pos in zip(train_win['fold_models'], train_win['test_trials']):
         test_pos = np.asarray(test_pos)
         fold_tidx = train_trial_index[test_pos]
@@ -483,13 +666,36 @@ def _cross_temporal_fold_accuracy(train_win: dict, test_win: dict) -> list[float
         y_hat = clf_fold.predict(X)
         y_true = train_labels[test_pos[keep]]
         fold_acc.append(balanced_accuracy_score(y_true, y_hat, adjusted=False))
-    return fold_acc
+        if not return_trial_predictions:
+            continue
+        held_out = test_pos[keep]
+        if positive_class is not None and hasattr(clf_fold, 'predict_proba'):
+            col = np.flatnonzero(clf_fold.classes_ == positive_class)
+            if len(col):
+                proba = np.full(len(train_labels), np.nan)
+                proba[held_out] = clf_fold.predict_proba(X)[:, col[0]]
+                fold_proba.append(proba)
+        if hasattr(clf_fold, 'decision_function'):
+            decision = clf_fold.decision_function(X)
+            if decision.ndim == 1:
+                full = np.full(len(train_labels), np.nan)
+                full[held_out] = decision
+                fold_decision.append(full)
+
+    def _mean_over_folds(per_fold: list[np.ndarray]) -> np.ndarray | None:
+        if not per_fold:
+            return None
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', category=RuntimeWarning)  # all-NaN trials
+            return np.nanmean(np.vstack(per_fold), axis=0)
+
+    return fold_acc, _mean_over_folds(fold_proba), _mean_over_folds(fold_decision)
 
 
 def decoder_helper(input_data,labels,decoder_type='linearSVC',crossval='5_fold',
                    crossval_index=None,labels_as_index=False,train_test_split_input=None,train_test_split_label=None,
                    regularization=None,penalty=None,l1_ratio=None,solver=None,n_jobs=None,set_random_state=None,
-                   other_data=None,scaler='robust',return_fold_models=False,sel_train_indices=None):
+                   other_data=None,scaler='robust',return_fold_models=False,train_mask=None):
     """Train and evaluate a decoder to predict labels from input data.
 
     This function provides a flexible interface for training various classification
@@ -550,8 +756,10 @@ def decoder_helper(input_data,labels,decoder_type='linearSVC',crossval='5_fold',
     return_fold_models : bool, default=False
         If True, also return a genuine per-fold fitted model for each cross-validation
         split (captured before the final all-trials refit) under output key 'fold_models'.
-    sel_train_indices : array-like, optional
-        Indices of selected training trials. If provided, only these trials will be used for training.
+    train_mask : array-like of bool, shape (n_samples,), optional
+        Rows of `input_data` that may be used for training. If provided, each fold's
+        training set (and the final all-trials fit) is restricted to rows where the mask
+        is True; test sets are unchanged.
 
     Returns
     -------
@@ -625,7 +833,7 @@ def decoder_helper(input_data,labels,decoder_type='linearSVC',crossval='5_fold',
         from sklearn.svm import LinearSVC
         if regularization is None:
             regularization = 1.0
-        if penalty is not None:
+        if penalty is None:
             penalty = 'l2'
         if solver is not None:
             logger.warning('Solver not used for LinearSVC')
@@ -665,14 +873,13 @@ def decoder_helper(input_data,labels,decoder_type='linearSVC',crossval='5_fold',
         if regularization is None:
             regularization = 1.0
         if penalty is not None:
-            # penalty = 'l2'
             logger.warning('Penalty is deprecated for logistic regression, use l1_ratio instead.')
         if l1_ratio is None:
             l1_ratio = 0 # default to 0, or L2
         if solver is None:
             solver = 'lbfgs'
-        clf=LogisticRegression(max_iter=5000,class_weight='balanced',
-                               C=regularization,penalty=penalty,solver=solver,n_jobs=n_jobs)
+        clf=LogisticRegression(max_iter=5000,class_weight='balanced',l1_ratio=l1_ratio,
+                               C=regularization,solver=solver,n_jobs=n_jobs)
 
     output={}
 
@@ -964,10 +1171,21 @@ def decoder_helper(input_data,labels,decoder_type='linearSVC',crossval='5_fold',
                             'leave_2_blocks_out_half_block_shifts_wraparound', 'leave_2_half_blocks_out_full_block_shifts',
                             '5x_5_fold']
 
-    for train,test in train_test_split:
+    if train_mask is not None:
+        train_mask = np.asarray(train_mask, dtype=bool)
+        if train_mask.shape != (len(y),):
+            raise ValueError(f"train_mask must have shape ({len(y)},), got {train_mask.shape}")
 
-        if sel_train_indices is not None:
-            train = [i for i in train if i in sel_train_indices]
+    for fold_idx, (train,test) in enumerate(train_test_split):
+
+        if train_mask is not None:
+            train = np.asarray(train, dtype=int)
+            train = train[train_mask[train]]
+            if len(np.unique(y[train])) < 2:
+                raise ValueError(
+                    f"Fold {fold_idx}: selected training trials contain fewer than 2 classes "
+                    f"({len(train)} trials remain after applying train_mask)"
+                )
 
         clf.fit(X[train],y[train])
         prediction=clf.predict(X[test])
@@ -1045,8 +1263,11 @@ def decoder_helper(input_data,labels,decoder_type='linearSVC',crossval='5_fold',
         else:
             decision_function=np.nanmean(np.stack(decision_function_all, axis=1),axis=1)
 
-    #fit on all trials
-    clf.fit(X, y)
+    #fit on all trials (restricted to selected training trials, if any), predict on all trials
+    if train_mask is not None:
+        clf.fit(X[train_mask], y[train_mask])
+    else:
+        clf.fit(X, y)
     ypred = clf.predict(X)
 
     if other_data is not None:
@@ -1290,7 +1511,7 @@ def exclude_structures_from_df(df, exclude_redundant_structures=True, exclude_ge
     """
     redundant_structures =['SCop', 'SCsg', 'SCzo', 'SCig', 'SCiw', 'SCdg', 'SCdw', 'ECT1', 'ECT2/3', 'ECT4', 'ECT5', 'ECT6a', 'ECT6b']
     general_structures =['CTXsp', 'STR', 'PAL', 'TH', 'HY', 'MB', 'P', 'MY', 'CB', 'VL', 'V3', 'V4', 'SEZ',
-                         'fiber tracts', 'scwm', 'root', 'lot', 'out of brain', 'undefined']
+                         'fiber tracts', 'scwm', 'root', 'lot', 'aco','ccb', 'out of brain', 'undefined']
 
     if exclude_redundant_structures:
         if type(df) == pl.DataFrame:
@@ -1316,7 +1537,27 @@ def exclude_structures_from_df(df, exclude_redundant_structures=True, exclude_ge
 
     return df
 
-def get_consolidated_s3_path(datacube_version='289'):
+def get_structure_exclusion_expr(exclude_redundant_structures=True, exclude_general_structures=True):
+    """Polars expression equivalent of exclude_structures_from_df, for use in lazy queries.
+
+    Returns a boolean expression that is True for rows whose 'structure' should be kept.
+    """
+    redundant_structures =['SCop', 'SCsg', 'SCzo', 'SCig', 'SCiw', 'SCdg', 'SCdw', 'ECT1', 'ECT2/3', 'ECT4', 'ECT5', 'ECT6a', 'ECT6b']
+    general_structures =['CTXsp', 'STR', 'PAL', 'TH', 'HY', 'MB', 'P', 'MY', 'CB', 'VL', 'V3', 'V4', 'SEZ',
+                         'fiber tracts', 'scwm', 'root', 'lot', 'aco','ccb', 'out of brain', 'undefined']
+    expr = pl.lit(True)
+    if exclude_redundant_structures:
+        expr = expr & ~pl.col('structure').is_in(redundant_structures)
+    if exclude_general_structures:
+        expr = (
+            expr
+            & ~pl.col('structure').is_in(general_structures)
+            #also remove any structure beginning with lowercase letter - indicating fiber tracts or out of brain
+            & ~(pl.col('structure').str.contains(r'^[a-z]') & pl.col('structure').ne('context_module'))
+        )
+    return expr
+
+def get_consolidated_s3_path(datacube_version='301'):
     return f"s3://aind-scratch-data/dynamic-routing/cache/nwb_components/v0.0.{datacube_version}/consolidated/"
 
 def load_single_session_decoder_accuracy(results_path, sel_session, combine_multi_probe_rec=True, use_linear_shift=True):
@@ -1609,7 +1850,7 @@ def load_session_wise_decoder_accuracy(
         results_path, session_list, session_table,
         combine_multi_probe_rec=True, keep_original_structure=False,
         exclude_redundant_structures=True, exclude_general_structures=True,
-        is_all_trials=False, use_linear_shift=True, datacube_version='289'):
+        is_all_trials=False, use_linear_shift=True, datacube_version='301'):
     """Load decoder accuracy with session-level metadata.
 
     Loads decoder results for multiple sessions and enriches them with behavioral
@@ -1625,9 +1866,8 @@ def load_session_wise_decoder_accuracy(
     session_table : polars.DataFrame or polars.LazyFrame
         DataFrame containing session-level metadata. Must include columns:
         - session_id
-        - n_passing_blocks
-        - cross_modality_dprime_vis_blocks
-        - cross_modality_dprime_aud_blocks
+        - n_good_blocks
+        - cross_modality_dprime
     combine_multi_probe_rec : bool, default=True
         If True, combine results from multiple probe insertions recording the same
         structure. If False, keep results from each probe separate.
@@ -1653,9 +1893,8 @@ def load_session_wise_decoder_accuracy(
         - balanced_accuracy_test : Decoder accuracy on held out test data across shifts
         - shift_idx : List of shift indices
         - total_n_units : Total number of units recorded in this structure
-        - n_passing_blocks : Number of behavioral blocks meeting quality criteria (cross modal dprime>=1)
-        - cross_modality_dprime_vis_blocks : Visual context discrimination (list)
-        - cross_modality_dprime_aud_blocks : Auditory context discrimination (list)
+        - n_good_blocks : Number of behavioral blocks meeting quality criteria (cross modal dprime>=1)
+        - cross_modality_dprime : Cross-modal discrimination (list)
 
         Sorted by session_id, structure, and unit_subsample_size.
 
@@ -1747,22 +1986,19 @@ def load_session_wise_decoder_accuracy(
                     pl.col('session_id').is_in(session_list)
                 ).select(
                     'session_id',
-                    'n_passing_blocks',
-                    'cross_modality_dprime_vis_blocks',
-                    'cross_modality_dprime_aud_blocks',
+                    'n_good_blocks',
+                    'cross_modality_dprime',
                 ).lazy(),
                 on='session_id',
                 how='left',
             )
             # get the means for each recording over repeats:
-            .group_by(grouping_cols | {'shift_idx', 'n_passing_blocks', 'cross_modality_dprime_vis_blocks',
-                                    'cross_modality_dprime_aud_blocks', 'total_n_units'}, maintain_order=True)
+            .group_by(grouping_cols | {'shift_idx', 'n_good_blocks', 'cross_modality_dprime', 'total_n_units'}, maintain_order=True)
             .agg(
                 pl.col('balanced_accuracy_test').mean(), # over repeats
             )
             # get the aligned result and median over shifts:
-            .group_by(grouping_cols - {'electrode_group_names'} | {'n_passing_blocks', 'cross_modality_dprime_vis_blocks',
-                                                                'cross_modality_dprime_aud_blocks', 'total_n_units'})
+            .group_by(grouping_cols - {'electrode_group_names'} | {'n_good_blocks', 'cross_modality_dprime', 'total_n_units'})
             .agg(
                 pl.col('balanced_accuracy_test').filter(pl.col('shift_idx') == 0).first().alias('mean_true'),
                 pl.col('balanced_accuracy_test').filter(pl.col('shift_idx') != 0).median().alias('median_null'),
@@ -1824,22 +2060,19 @@ def load_session_wise_decoder_accuracy(
                     pl.col('session_id').is_in(session_list)
                 ).select(
                     'session_id',
-                    'n_passing_blocks',
-                    'cross_modality_dprime_vis_blocks',
-                    'cross_modality_dprime_aud_blocks',
+                    'n_good_blocks',
+                    'cross_modality_dprime',
                 ).lazy(),
                 on='session_id',
                 how='left',
             )
             # get the means for each recording over repeats:
-            .group_by(grouping_cols | {'shift_idx', 'n_passing_blocks', 'cross_modality_dprime_vis_blocks',
-                                    'cross_modality_dprime_aud_blocks', 'total_n_units'}, maintain_order=True)
+            .group_by(grouping_cols | {'shift_idx', 'n_good_blocks', 'cross_modality_dprime', 'total_n_units'}, maintain_order=True)
             .agg(
                 pl.col('balanced_accuracy_test').mean(), # over repeats
             )
             # get the aligned result and median over shifts:
-            .group_by(grouping_cols - {'electrode_group_names'} | {'n_passing_blocks', 'cross_modality_dprime_vis_blocks',
-                                                                'cross_modality_dprime_aud_blocks', 'total_n_units'})
+            .group_by(grouping_cols - {'electrode_group_names'} | {'n_good_blocks', 'cross_modality_dprime', 'total_n_units'})
             .agg(
                 pl.col('balanced_accuracy_test').first().alias('mean_true'),
             )
@@ -1857,7 +2090,7 @@ def load_session_wise_decoder_accuracy(
 
 
 def load_single_session_decoder_confidence(results_path, sel_session, combine_multi_probe_rec=True, 
-                                           predict_proba_alias='predict_proba', datacube_version='289'):
+                                           predict_proba_alias='predict_proba', datacube_version='301'):
     """Load decoder confidence (predicted probabilities) for a single session.
 
     Loads trial-by-trial decoder predictions and enriches them with trial metadata
@@ -1998,7 +2231,7 @@ def load_single_session_decoder_confidence(results_path, sel_session, combine_mu
 
 def load_single_session_decoder_confidence_spont_epoch(results_path, sel_session, combine_multi_probe_rec=True, 
                                                        predict_proba_alias='predict_proba_spont',
-                                                       datacube_version='289'):
+                                                       datacube_version='301'):
     """Load decoder predictions for spontaneous (non-task) epochs in a single session.
 
     Applies trained decoders to spontaneous activity epochs to assess whether context
@@ -2151,7 +2384,8 @@ def load_single_session_decoder_confidence_spont_epoch(results_path, sel_session
 def load_session_wise_decoder_confidence(
         results_path, session_list, combine_multi_probe_rec=True,
         exclude_redundant_structures=True, exclude_general_structures=True,
-        predict_proba_alias='predict_proba', datacube_version='289'):
+        predict_proba_alias='predict_proba', datacube_version='301',
+        session_chunk_size=30):
     """Load decoder confidence across multiple sessions with trial-level predictions.
 
     Aggregates trial-by-trial decoder predictions across sessions, averaging over
@@ -2173,6 +2407,9 @@ def load_session_wise_decoder_confidence(
         If True, exclude general anatomical regions and non-neural tissue.
     predict_proba_alias : str, default='predict_proba'
         Column name for predicted probabilities.
+    session_chunk_size : int or None, default=10
+        Number of sessions to process per query. Smaller values lower peak memory
+        at the cost of more parquet scans. None processes all sessions at once.
 
     Returns
     -------
@@ -2220,102 +2457,100 @@ def load_session_wise_decoder_confidence(
     ... )
     """
 
-    col_names=pl.scan_parquet(results_path)
+    col_names = pl.scan_parquet(results_path).collect_schema().names()
     consolidated_s3_path = get_consolidated_s3_path(datacube_version=datacube_version)
 
-    grouping_cols = {
-        'session_id',
-        'structure',
-        'bin_center',
-        'bin_size',
-        'electrode_group_names',
-        'unit_subsample_size',
-        'unit_criteria',
-        'time_aligned_to',
-        'trial_index',
-    }
-
+    key_cols = ['session_id', 'structure', 'unit_subsample_size', 'bin_center', 'bin_size', 'time_aligned_to']
+    # per-group values, identical (or averaged) across repeats: one copy per group.
+    # 'labels' is a list per row - carrying it through the explode duplicates it n_trials times
+    meta_agg_expr = [pl.col('balanced_accuracy_test').mean()]
+    meta_cols = ['balanced_accuracy_test']
     if 'labels' in col_names:
-        grouping_cols.add('labels')
+        meta_agg_expr.append(pl.col('labels').first())
+        meta_cols.append('labels')
 
-    final_agg_cols = {
-        predict_proba_alias,
-        'trial_index',
-        'is_vis_rewarded',
-        'stim_name',
-        'is_response',
-        'trial_index_in_block',
-        'block_index',
-        'stim_start_time',
-    }
-
-    explode_cols={
-        predict_proba_alias,
-        'trial_index',
-    }
-
-    explode_agg_expr=(
-        pl.col('balanced_accuracy_test').mean(),
-        pl.col(predict_proba_alias).mean(),
-    )
-
+    value_cols = [predict_proba_alias]
     if 'decision_function' in col_names:
-        final_agg_cols.add('decision_function')
-        explode_cols.add('decision_function')
-        explode_agg_expr += (pl.col('decision_function').mean(),)
+        value_cols.append('decision_function')
+
+    trial_cols = ['is_vis_rewarded', 'stim_name', 'is_response', 'trial_index_in_block', 'block_index', 'stim_start_time']
 
     combine_multi_probe_expr = get_multi_probe_expr(combine_multi_probe_rec)
+    structure_expr = get_structure_exclusion_expr(exclude_redundant_structures, exclude_general_structures)
 
-    decoder_confidence_df = (
-        pl.scan_parquet(results_path,extra_columns='ignore')
-        .filter(
-            pl.col('session_id').is_in(session_list),
-        )
-        #make new column that indicates whether a row is the sole recording from a structure in a session
-        .with_columns(
-            pl.col('electrode_group_names').flatten().n_unique().eq(1).over({'session_id','structure'}).alias('is_sole_recording'),
-        )
-        #Grab only rows according to combine_multi_probe_rec toggle
-        #Grab only rows that have is_all_trials == True, only these have predict_proba
-        .filter(
-            combine_multi_probe_expr,
-            pl.col('is_all_trials'),
-        )
-        .with_columns(
-            pl.col('trial_indices').alias('trial_index')
-        )
-        .drop('shift_idx', 'is_all_trials', 'electrode_group_names', 'unit_criteria', 'is_sole_recording')
-        .explode(explode_cols)
-        .group_by(grouping_cols - {'electrode_group_names', 'unit_criteria'})
-        .agg(explode_agg_expr)
-        .join(
-            other=(
-                pl.scan_parquet(consolidated_s3_path + 'trials.parquet')
-                .with_columns(
-                    pl.col('session_id').str.split('_').list.slice(0, 2).list.join('_'),
-                    #iti column?
-                )
-                .select(
-                    'session_id', 'trial_index', 'is_vis_rewarded', 'stim_name', 'is_response',
-                    'trial_index_in_block', 'block_index', 'stim_start_time')
-            ),
-            on=['session_id','trial_index'],
-            how='inner',
-        )
-        .group_by(grouping_cols - {'electrode_group_names', 'unit_criteria', 'trial_index'})
-        .agg(
-            pl.col('balanced_accuracy_test').first(),
-            pl.col(final_agg_cols).sort_by('trial_index'),
+    session_list = list(session_list)
+    if not session_list:
+        raise ValueError("session_list is empty")
 
+    # trials table is small - load once for all requested sessions
+    trials_df = (
+        pl.scan_parquet(consolidated_s3_path + 'trials.parquet')
+        .with_columns(
+            pl.col('session_id').str.split('_').list.slice(0, 2).list.join('_'),
         )
-        .sort('session_id','structure', 'unit_subsample_size', 'bin_center')
-        .collect(engine='streaming')
+        .filter(pl.col('session_id').is_in(session_list))
+        .select('session_id', 'trial_index', *trial_cols)
+        .collect()
     )
 
-    decoder_confidence_df = exclude_structures_from_df(
-        decoder_confidence_df,
-        exclude_redundant_structures=exclude_redundant_structures,
-        exclude_general_structures=exclude_general_structures
+    def _load_chunk(sessions):
+        base = (
+            pl.scan_parquet(results_path, extra_columns='ignore')
+            .filter(
+                pl.col('session_id').is_in(sessions),
+                structure_expr,
+            )
+            #make new column that indicates whether a row is the sole recording from a structure in a session
+            .with_columns(
+                pl.col('electrode_group_names').flatten().n_unique().eq(1).over('session_id', 'structure').alias('is_sole_recording'),
+            )
+            #Grab only rows according to combine_multi_probe_rec toggle
+            #Grab only rows that have is_all_trials == True, only these have predict_proba
+            .filter(
+                combine_multi_probe_expr,
+                pl.col('is_all_trials'),
+            )
+        )
+
+        meta_df = (
+            base
+            .select(*key_cols, *meta_cols)
+            .group_by(key_cols)
+            .agg(meta_agg_expr)
+            .collect(engine='streaming')
+        )
+
+        values_df = (
+            base
+            .select(*key_cols, *value_cols, pl.col('trial_indices').alias('trial_index'))
+            .explode(*value_cols, 'trial_index')
+            #average across repeats
+            .group_by(*key_cols, 'trial_index')
+            .agg(pl.col(value_cols).mean())
+            .join(
+                trials_df.lazy(),
+                on=['session_id', 'trial_index'],
+                how='inner',
+            )
+            #re-aggregate to one list per group
+            .group_by(key_cols)
+            .agg(pl.col(*value_cols, 'trial_index', *trial_cols).sort_by('trial_index'))
+            .collect(engine='streaming')
+        )
+
+        return values_df.join(meta_df, on=key_cols, how='left', nulls_equal=True)
+
+    if not session_chunk_size:
+        session_chunk_size = len(session_list)
+    chunks = [
+        _load_chunk(session_list[i:i + session_chunk_size])
+        for i in range(0, len(session_list), session_chunk_size)
+    ]
+
+    decoder_confidence_df = (
+        pl.concat(chunks, how='vertical_relaxed')
+        .select(*key_cols, *meta_cols, *value_cols, 'trial_index', *trial_cols)
+        .sort('session_id', 'structure', 'unit_subsample_size', 'bin_center')
     )
 
     return decoder_confidence_df
@@ -2324,7 +2559,8 @@ def load_session_wise_decoder_confidence(
 def load_session_wise_decoder_confidence_spont_epoch(
         results_path, session_list, combine_multi_probe_rec=True,
         exclude_redundant_structures=True, exclude_general_structures=True,
-        predict_proba_alias='predict_proba_spont', datacube_version='289'):
+        predict_proba_alias='predict_proba_spont', datacube_version='301',
+        session_chunk_size=30):
     """Load decoder predictions for spontaneous epochs across multiple sessions.
 
     Aggregates decoder predictions during spontaneous (non-task) periods across
@@ -2347,6 +2583,9 @@ def load_session_wise_decoder_confidence_spont_epoch(
         If True, exclude general anatomical regions and non-neural tissue.
     predict_proba_alias : str, default='predict_proba_spont'
         Column name for predicted probabilities during spontaneous epochs.
+    session_chunk_size : int or None, default=10
+        Number of sessions to process per query. Smaller values lower peak memory
+        at the cost of more parquet scans. None processes all sessions at once.
 
     Returns
     -------
@@ -2399,89 +2638,84 @@ def load_session_wise_decoder_confidence_spont_epoch(
     ... )
     """
 
-    #define grouping columns - maintain compatibility with older results
-    col_names=pl.scan_parquet(results_path)
+    col_names = pl.scan_parquet(results_path).collect_schema().names()
 
     if 'predict_proba_spont' not in col_names and 'decision_function_spont' not in col_names:
         raise ValueError("Neither 'predict_proba_spont' nor 'decision_function_spont' columns found in the results. Please check the results file for the expected columns.")
 
-    grouping_cols = {
-        'session_id',
-        'structure',
-        'bin_center',
-        'bin_size',
-        'electrode_group_names',
-        'unit_subsample_size',
-        'unit_criteria',
-        'time_aligned_to',
-    }
-
-    final_agg_cols = {
-        predict_proba_alias,
-        'trial_index',
-    }
-
-    explode_cols={
-        predict_proba_alias,
-        'trial_index',
-    }
-
-    explode_agg_expr=(
-        pl.col(predict_proba_alias).mean(),
-        pl.col('spont_trial_times').first(),
-        pl.col('spont_epoch_name').first(),
-        pl.col('spont_trial_is_rewarded').first(),
-    )
-
+    key_cols = ['session_id', 'structure', 'unit_subsample_size', 'bin_center', 'bin_size', 'time_aligned_to']
+    # per-group metadata lists: identical across repeats, so keep one copy per group
+    # (carrying these through the explode duplicates each list n_trials times -> O(n_trials^2) memory)
+    meta_cols = ['spont_trial_times', 'spont_epoch_name', 'spont_trial_is_rewarded']
+    value_cols = [predict_proba_alias]
     if 'decision_function_spont' in col_names:
-        final_agg_cols.add('decision_function_spont')
-        explode_cols.add('decision_function_spont')
-        explode_agg_expr += (pl.col('decision_function_spont').mean(),)
+        value_cols.append('decision_function_spont')
 
     combine_multi_probe_expr = get_multi_probe_expr(combine_multi_probe_rec)
 
+    # structure exclusion applied lazily, before any heavy work
+    structure_expr = get_structure_exclusion_expr(exclude_redundant_structures, exclude_general_structures)
+
+    def _load_chunk(sessions):
+        base = (
+            pl.scan_parquet(results_path, extra_columns='ignore')
+            .filter(
+                pl.col('session_id').is_in(sessions),
+                structure_expr,
+            )
+            #make new column that indicates whether a row is the sole recording from a structure in a session
+            .with_columns(
+                pl.col('electrode_group_names').flatten().n_unique().eq(1).over('session_id', 'structure').alias('is_sole_recording'),
+            )
+            #Grab only rows according to combine_multi_probe_rec toggle
+            #Grab only rows that have is_all_trials == True, only these have predict_proba
+            .filter(
+                combine_multi_probe_expr,
+                pl.col('is_all_trials'),
+            )
+        )
+
+        meta_df = (
+            base
+            .select(*key_cols, *meta_cols)
+            .group_by(key_cols)
+            .agg(pl.col(meta_cols).first())
+            .collect(engine='streaming')
+        )
+
+        values_df = (
+            base
+            .select(*key_cols, *value_cols)
+            .with_columns(
+                pl.int_ranges(0, pl.col(predict_proba_alias).list.len()).alias('trial_index')
+            )
+            .explode(*value_cols, 'trial_index')
+            #average across repeats
+            .group_by(*key_cols, 'trial_index')
+            .agg(pl.col(value_cols).mean())
+            #re-aggregate to one list per group
+            .group_by(key_cols)
+            .agg(pl.col(*value_cols, 'trial_index').sort_by('trial_index'))
+            .collect(engine='streaming')
+        )
+
+        return values_df.join(meta_df, on=key_cols, how='left', nulls_equal=True)
+
+    session_list = list(session_list)
+    if not session_chunk_size:
+        session_chunk_size = max(len(session_list), 1)
+    chunks = [
+        _load_chunk(session_list[i:i + session_chunk_size])
+        for i in range(0, len(session_list), session_chunk_size)
+    ]
+
+    if not chunks:
+        raise ValueError("session_list is empty")
+
     decoder_confidence_spont_df = (
-        pl.scan_parquet(results_path,extra_columns='ignore')
-        #make new column that indicates whether a row is the sole recording from a structure in a session
-        .filter(
-            pl.col('session_id').is_in(session_list),
-        )
-        .with_columns(
-            pl.col('electrode_group_names').flatten().n_unique().eq(1).over({'session_id','structure'}).alias('is_sole_recording'),
-        )
-        #Grab only rows according to combine_multi_probe_rec toggle
-        #Grab only rows that have is_all_trials == True, only these have predict_proba
-        .filter(
-            combine_multi_probe_expr,
-            pl.col('is_all_trials'),
-        )
-
-        .with_columns(
-            pl.int_ranges(0, pl.col(predict_proba_alias).list.len()).alias('trial_index')
-        )
-        .drop(
-            'shift_idx', 'is_all_trials', 'electrode_group_names', 'unit_criteria', 'is_sole_recording',
-            'predict_proba', 'predict_proba_all_trials', 'decision_function', 'decision_function_all',
-            'balanced_accuracy_test','balanced_accuracy_train','unit_ids','coefs', 'trial_indices'
-        )
-        .explode(explode_cols)
-        .group_by('session_id', 'structure', 'unit_subsample_size', 'bin_center', 'bin_size', 'time_aligned_to', 'trial_index', )
-        .agg(explode_agg_expr)
-        .group_by(grouping_cols - {'electrode_group_names', 'unit_criteria'})
-        .agg(
-            pl.col('spont_trial_times').first(),
-            pl.col('spont_epoch_name').first(),
-            pl.col('spont_trial_is_rewarded').first(),
-            pl.col(final_agg_cols).sort_by('trial_index')
-        )
-        .sort('session_id','structure', 'unit_subsample_size', 'bin_center', 'bin_size', 'time_aligned_to', )
-        .collect(engine='streaming')
-    )
-
-    decoder_confidence_spont_df = exclude_structures_from_df(
-        decoder_confidence_spont_df,
-        exclude_redundant_structures=exclude_redundant_structures,
-        exclude_general_structures=exclude_general_structures
+        pl.concat(chunks, how='vertical_relaxed')
+        .select(*key_cols, *meta_cols, *value_cols, 'trial_index')
+        .sort(key_cols)
     )
 
     return decoder_confidence_spont_df
@@ -2569,7 +2803,7 @@ def load_decoder_coefs(results_path, session_list, combine_multi_probe_rec=True,
 
     return decoder_coefs_df
 
-def get_average_session_structure_ccf_coords(results_session_df,all_units_table_path=None,datacube_version='289'):
+def get_average_session_structure_ccf_coords(results_session_df,all_units_table_path=None,datacube_version='301'):
     """Calculate average CCF coordinates for each session-structure combination.
 
     Computes the mean Allen Institute Common Coordinate Framework (CCF) coordinates
@@ -2585,7 +2819,7 @@ def get_average_session_structure_ccf_coords(results_session_df,all_units_table_
     all_units_table_path : str, optional
         Path to consolidated units table parquet file containing CCF coordinates.
         If None, uses default path:
-        's3://aind-scratch-data/dynamic-routing/cache/nwb_components/v0.0.289/consolidated/units.parquet'
+        's3://aind-scratch-data/dynamic-routing/cache/nwb_components/v0.0.301/consolidated/units.parquet'
 
     Returns
     -------
@@ -2619,7 +2853,7 @@ def get_average_session_structure_ccf_coords(results_session_df,all_units_table_
     >>> plt.scatter(merged['ccf_ap'], merged['mean_diff'])
     """
 
-    consolidated_s3_path=get_consolidated_s3_path(datacube_version='289')
+    consolidated_s3_path=get_consolidated_s3_path(datacube_version='301')
 
     if type(results_session_df) == pd.DataFrame or type(results_session_df) == pl.DataFrame:
         if type(results_session_df) == pl.DataFrame:
@@ -2699,8 +2933,8 @@ def get_context_switch_table(predict_proba_pd, session_list, sel_unit_subsample_
     else:
         get_trials_rel_to_switch=list(trials_rel_to_switch)
 
-    all_performance=pl.scan_parquet('s3://aind-scratch-data/dynamic-routing/cache/nwb_components/v0.0.289/consolidated/performance.parquet').collect().to_pandas()
-    all_trials=pl.scan_parquet('s3://aind-scratch-data/dynamic-routing/cache/nwb_components/v0.0.289/consolidated/trials.parquet').collect().to_pandas()
+    all_performance=pl.scan_parquet('s3://aind-scratch-data/dynamic-routing/cache/nwb_components/v0.0.301/consolidated/performance.parquet').collect().to_pandas()
+    all_trials=pl.scan_parquet('s3://aind-scratch-data/dynamic-routing/cache/nwb_components/v0.0.301/consolidated/trials.parquet').collect().to_pandas()
 
     if sel_unit_subsample_size is None:
         #get the first unique unit_subsample_size
@@ -2863,6 +3097,88 @@ def exclude_instruction_trials(input, is_instruction_trial):
     adjusted_input[is_instruction_trial] = np.nan
     return adjusted_input
 
+#build table with decoder confidence for each trial
+def generate_trials_table_with_decoder_confidence(
+        predict_proba_pd,
+        session_list,
+        sel_unit_subsample_size,
+        sel_bin_center,
+        sel_time_aligned_to='stim_start_time', 
+        normalize_by_block=False
+    ):
+
+    all_structures=[]
+    trials_list=[]
+
+    all_performance=dr_datacube.get_lf(name='performance', session_type = None, with_behavior_filter = False,).collect().to_pandas()
+    all_trials=dr_datacube.get_lf(name='trials', session_type = None, with_behavior_filter = False,).collect().to_pandas()
+
+    # #for each unique session
+    for ss,session_id in enumerate(session_list):
+
+        session_confidence=predict_proba_pd.query(
+            'session_id==@session_id and unit_subsample_size==@sel_unit_subsample_size and \
+             bin_center==@sel_bin_center and time_aligned_to==@sel_time_aligned_to')
+        session_structures=session_confidence['structure'].unique()
+
+        if len(session_confidence)==0:
+            print(f'session_id {session_id} has no predict_proba data, skipping...')
+            continue
+
+        session_labels=session_confidence['labels'].values[0] if 'labels' in session_confidence.columns else None
+
+        #load trials table & performance table
+        trials=all_trials.query('session_id==@session_id').copy()
+        performance=all_performance.query('session_id==@session_id')
+
+        if not any(len(p)==len(trials) for p in session_confidence['predict_proba']):
+            print(f'session_id {session_id} has different number of trials than predict_proba table, skipping...')
+            continue
+
+        #### How to normalize response rate by block/session?? ###
+
+        for block_index in trials['block_index'].unique():
+            block_performance=performance.query('block_index==@block_index')
+            trials.loc[trials['block_index']==block_index,'block_dprime']=block_performance['cross_modality_dprime'].values[0]
+
+
+        trials['session_dprime']=performance['cross_modality_dprime'].mean()
+        trials['session_id']=session_id
+        trials['labels']=session_labels
+
+        for structure in session_structures:
+            # ss=session_structures[0]
+            structure_confidence=session_confidence.query('structure==@structure')
+            if len(structure_confidence)==0:
+                continue
+            structure_predict_proba=structure_confidence['predict_proba'].values[0]
+
+            if len(structure_predict_proba)!=len(trials):
+                print(f'session_id {session_id}, structure {structure}: predict_proba length '
+                      f'({len(structure_predict_proba)}) != number of trials ({len(trials)}), skipping structure...')
+                continue
+
+            if normalize_by_block:
+                block_normalized_predict_proba=np.full(len(trials), np.nan)
+                for block_index in trials['block_index'].unique():
+                    block_trial_idx=trials.query('block_index==@block_index')['trial_index'].values
+                    block_normalized_predict_proba[block_trial_idx]=structure_predict_proba[block_trial_idx]-np.nanmean(structure_predict_proba[block_trial_idx])
+
+                # trials[structure+'_predict_proba']=structure_predict_proba
+                trials[structure+'_predict_proba']=block_normalized_predict_proba
+            else:
+                trials[structure+'_predict_proba']=structure_predict_proba
+
+            if structure not in all_structures:
+                all_structures.append(structure)
+
+        trials_list.append(trials)
+
+    if len(trials_list)==0:
+        raise ValueError('no sessions had matching predict_proba data')
+
+    return pd.concat(trials_list,axis=0,ignore_index=True)
+
 
 
 def group_structures(frame: polars._typing.FrameType, keep_originals=True) -> polars._typing.FrameType:
@@ -2880,6 +3196,9 @@ def group_structures(frame: polars._typing.FrameType, keep_originals=True) -> po
         "ECT5": 'ECT',
         "ECT6a": 'ECT',
         "ECT4": 'ECT',
+        #combine GPi and SNr, similar function
+        "GPi": "GPi-SNr",
+        "SNr": "GPi-SNr",
         # NOTE: context module contains structures in the top 30% of decoding accuracy 
         # (using 10 units, strict activity_drift<=0.1, min 3 mice)
         'SCm': 'context_module',
@@ -2922,6 +3241,31 @@ def group_structures(frame: polars._typing.FrameType, keep_originals=True) -> po
     )
     return frame
 
+#simplified structure grouping for correlations
+def get_simplified_structure_grouping() -> dict:
+    simplified_structure_grouping = {
+        'VIS': ['VISp', 'VISa', 'VISal', 'VISam', 'VISl', 'VISli', 'VISp', 'VISpl', 'VISpm', 'VISpor'],
+        'AUD': ['AUDp', 'AUDv', 'AUDd', 'AUDpo'],
+        'AI': ['AIp', 'AIv', 'AId', 'GU', 'VISC'],
+        'RSP': ['RSPagl', 'RSPd', 'RSPv'],
+        'HPF': ['CA1', 'CA2', 'CA3', 'DG', 'ENTl', 'ENTm', 'PAR', 'POST', 'PRE', 'SUB', 'ProS'],
+        'OLF': ['OLF','AON','AOB','MOB','TT','DP','PIR'],
+        'THALsm': ['VAL','VM','VPL','VPLpc','VPM','MGd','MGv','MGm','LGd'],
+        'THALpm': ['LP','PO','POL','SGN','Eth', #
+                'AV','AMd','AMv','AD','IAM','IAD','LD', #
+                'IMD','MD','SMT','PR', #
+                'PVT','PT','RE','Xi', #
+                'RH','PCN','CM','CL','PF','PIL', #
+                'RT', #
+                'IGL','IntG','LGv','SubG', #
+                'MH','LH' #
+                ],
+        'AMY': ['BLAp','CEAm'],
+        'BG': ['GP','GPe','GPi','SNr','SNc','VTA'],
+        'LS': ['LSc','LSr','LSv'],
+    }
+    return simplified_structure_grouping
+
 def repeat_multi_probe_areas(frame: polars._typing.FrameType) -> polars._typing.FrameType:
     """"If an area is recorded on multiple probes, transform the dataframe so it has rows for each
     probe and a row for both probes combined ('electrode_group_names': List[String])"""
@@ -2945,6 +3289,472 @@ def repeat_multi_probe_areas(frame: polars._typing.FrameType) -> polars._typing.
         .drop('electrode_group_name')
     )
 
+def average_predict_proba_by_structure_grouping(
+        sel_bin_center,
+        session_list,
+        include_spont=False, 
+        use_first_spont_epoch_only=True,
+        predict_proba_pd=None, 
+        predict_proba_spont_pd=None,
+        simplified_structure_grouping=None
+        ):
+
+    new_predict_proba_pd = []
+
+    #round bin_center to 3 decimal places to avoid floating point issues
+    predict_proba_pd['bin_center']=predict_proba_pd['bin_center'].round(3)
+
+    all_trials=pl.scan_parquet('s3://aind-scratch-data/dynamic-routing/cache/nwb_components/v0.0.301/consolidated/trials.parquet').collect().to_pandas()
+
+    #loop through each session
+    for sel_session in session_list:
+        print(f'Processing session {sel_session}')
+
+        session_trials=all_trials.query('session_id==@sel_session')
+        
+        #get the table for the session
+        predict_proba_pd_session=predict_proba_pd.query(f'session_id=="{sel_session}" and bin_center=={sel_bin_center}').reset_index(drop=True)
+        
+        if include_spont:
+            if predict_proba_spont_pd is None:
+                print(f'No spontaneous data provided; must provide predict_proba_spont_pd if include_spont is True')
+                break
+            
+            predict_proba_spont_pd_session=predict_proba_spont_pd.query(f'session_id=="{sel_session}" and bin_center=={sel_bin_center}').reset_index(drop=True)
+        
+            if len(predict_proba_spont_pd_session)==0:
+                print(f'no spontaneous data found for session {sel_session}; skipping')
+                continue
+
+            #option to limit to using only the first spont epoch for correlations
+            if use_first_spont_epoch_only:
+                for rr,row in predict_proba_spont_pd_session.iterrows():
+                    spont_epoch_name=row['spont_epoch_name']
+                    spont_block_change_inds=np.where(np.diff(spont_epoch_name=='Spontaneous'))[0]+1
+                    
+                    if len(spont_epoch_name)>len(row['trial_index']):
+                        spont_epoch_name=row['spont_epoch_name'][:len(row['trial_index'])]
+
+                    first_spont_block_inds=np.where(
+                        (spont_epoch_name=='Spontaneous')
+                        & (row['trial_index']<=spont_block_change_inds[0])
+                    )[0]
+
+                    predict_proba_spont_pd_session.at[rr,'decision_function_spont']=np.array(row['decision_function_spont'])[first_spont_block_inds]
+                    predict_proba_spont_pd_session.at[rr,'predict_proba_spont']=np.array(row['predict_proba_spont'])[first_spont_block_inds]
+                    predict_proba_spont_pd_session.at[rr,'trial_index']=np.array(row['trial_index'])[first_spont_block_inds]
+                    predict_proba_spont_pd_session.at[rr,'spont_trial_times']=np.array(row['spont_trial_times'])[first_spont_block_inds]
+                    predict_proba_spont_pd_session.at[rr,'spont_epoch_name']=np.array(row['spont_epoch_name'])[first_spont_block_inds]
+                    predict_proba_spont_pd_session.at[rr,'spont_trial_is_rewarded']=np.array(row['spont_trial_is_rewarded'])[first_spont_block_inds]
+
+
+            predict_proba_pd_session=pd.merge(
+                predict_proba_pd_session, predict_proba_spont_pd_session, 
+                on=['session_id','structure','unit_subsample_size','bin_center','time_aligned_to'],
+                suffixes=['','_spont'])
+            
+            spont_is_pre_task=predict_proba_pd_session['spont_trial_times'].iloc[0]<session_trials['start_time'].iloc[0]
+
+            predict_proba_pd_session['spont_is_pre_task']=[spont_is_pre_task]*len(predict_proba_pd_session)
+
+        #loop through each structure in the simplified_structure_grouping
+        for new_structure, old_structures in simplified_structure_grouping.items():
+            if len(old_structures) > 1:
+                #get the rows for the old structures
+                old_structure_rows = predict_proba_pd_session.query(f'structure in {old_structures}')
+
+                #check if length of predict_proba for each rows match
+                if old_structure_rows['predict_proba'].apply(len).nunique() > 1:
+                    print(f'Warning: predict_proba lengths do not match for session {sel_session} and structures {old_structures}. Skipping...')
+                    continue
+
+                if not old_structure_rows.empty:
+                    if include_spont:
+                        new_structure_row = {
+                            'session_id': sel_session,
+                            'structure': new_structure,
+                            'unit_subsample_size': old_structure_rows['unit_subsample_size'].iloc[0],
+                            'bin_center': old_structure_rows['bin_center'].iloc[0],
+                            'time_aligned_to': old_structure_rows['time_aligned_to'].iloc[0],
+                            'balanced_accuracy_test': old_structure_rows['balanced_accuracy_test'].mean(),
+                            'predict_proba': [old_structure_rows['predict_proba'].mean()],
+                            'decision_function' : [old_structure_rows['decision_function'].mean()],
+                            'trial_index': [old_structure_rows['trial_index'].iloc[0]],
+                            'is_vis_rewarded': [old_structure_rows['is_vis_rewarded'].iloc[0]],
+                            'stim_name': [old_structure_rows['stim_name'].iloc[0]],
+                            'is_response': [old_structure_rows['is_response'].iloc[0]],
+                            'predict_proba_spont': [old_structure_rows['predict_proba_spont'].mean()],
+                            'decision_function_spont': [old_structure_rows['decision_function_spont'].mean()],
+                            'spont_trial_times': [old_structure_rows['spont_trial_times'].iloc[0]],
+                            'spont_epoch_name': [old_structure_rows['spont_epoch_name'].iloc[0]],
+                            'spont_trial_is_rewarded': [old_structure_rows['spont_trial_is_rewarded'].iloc[0]],
+                            'trial_index_spont': [old_structure_rows['trial_index_spont'].iloc[0]],
+                            'spont_is_pre_task': [old_structure_rows['spont_is_pre_task'].iloc[0]]
+                        }
+                    else:
+                        new_structure_row = {
+                            'session_id': sel_session,
+                            'structure': new_structure,
+                            'unit_subsample_size': old_structure_rows['unit_subsample_size'].iloc[0],
+                            'bin_center': old_structure_rows['bin_center'].iloc[0],
+                            'time_aligned_to': old_structure_rows['time_aligned_to'].iloc[0],
+                            'balanced_accuracy_test': old_structure_rows['balanced_accuracy_test'].mean(),
+                            'predict_proba': [old_structure_rows['predict_proba'].mean()],
+                            'decision_function' : [old_structure_rows['decision_function'].mean()],
+                            'trial_index': [old_structure_rows['trial_index'].iloc[0]],
+                            'is_vis_rewarded': [old_structure_rows['is_vis_rewarded'].iloc[0]],
+                            'stim_name': [old_structure_rows['stim_name'].iloc[0]],
+                            'is_response': [old_structure_rows['is_response'].iloc[0]],
+                        }
+
+                    predict_proba_pd_session = pd.concat([predict_proba_pd_session, pd.DataFrame(new_structure_row)], axis=0, ignore_index=True)
+                    
+                    #drop the old structure rows from the new_predict_proba_pd
+                    predict_proba_pd_session = predict_proba_pd_session.query(f'structure not in {old_structures}')
+
+            else:
+                #if only one old structure, just rename it to the new structure
+                predict_proba_pd_session.loc[predict_proba_pd_session['session_id'] == sel_session, 'structure'] = old_structures[0]
+
+        #update the new_predict_proba_pd with the session results
+        # new_predict_proba_pd = pd.concat([new_predict_proba_pd, predict_proba_pd_session], axis=0, ignore_index=True)
+        new_predict_proba_pd.append(predict_proba_pd_session)
+        
+    new_predict_proba_pd = pd.concat(new_predict_proba_pd, axis=0, ignore_index=True)
+
+    return new_predict_proba_pd
+
+# get predict proba from each structure in this session (at selected time bin), correct it, append to the trials table, correlate across structures
+def correlate_predict_proba_across_structures(
+    data_table,
+    session_table,
+    session_list,
+    sel_time_bin,
+    sel_time_aligned_to,
+    sel_unit_subsample_size,
+    correction='flip_aud',
+    excl_instruction_trials=True,
+    include_spontaneous=True,
+    spont_correction='subtract_mean',
+):
+
+    all_trials_table=dr_datacube.get_lf(name='trials', session_type = None, with_behavior_filter = False,).collect()
+
+    data_table['bin_center']=data_table['bin_center'].round(3)
+
+    if include_spontaneous:
+        predict_proba_corr_dict={
+            'session_id':[],
+            'time_bin':[],
+            'structure_0':[],
+            'structure_1':[],
+            'r_task_predict_proba':[],
+            'p_task_predict_proba':[],
+            'r_task_decision_function':[],
+            'p_task_decision_function':[],
+            'r_spont_predict_proba':[],
+            'p_spont_predict_proba':[],
+            'r_spont_decision_function':[],
+            'p_spont_decision_function':[],
+        }
+    else:
+        predict_proba_corr_dict={
+            'session_id':[],
+            'time_bin':[],
+            'structure_0':[],
+            'structure_1':[],
+            'r_task_predict_proba':[],
+            'p_task_predict_proba':[],
+            'r_task_decision_function':[],
+            'p_task_decision_function':[],
+        }
+
+    for sel_session in session_list:
+
+        if len(data_table.query(f'session_id=="{sel_session}"'))==0:
+            print(f'no data for session {sel_session}; skipping')
+            continue
+
+        session_structures=data_table.query(f'session_id=="{sel_session}"')['structure'].unique()
+        session_trials=all_trials_table.filter(pl.col('session_id').eq(sel_session)).sort('trial_index')
+
+        if (
+            session_trials['block_index'].n_unique() == 1
+            and not (
+                session_table.filter(
+                    pl.col('session_id') == session_trials['session_id'][0], 
+                    pl.col('is_templeton'),
+                )
+            ).is_empty()
+        ):
+            print(f'Adding dummy context labels for Templeton session {sel_session}')
+            session_trials = (
+                session_trials
+                .with_columns(
+                    pl.col('start_time').sub(pl.col('start_time').min().over('session_id')).truediv(10*60).floor().clip(0, 5).alias('block_index')
+                    # short 7th block will sometimes be present: merge into 6th with clip
+                )
+                .with_columns(
+                    pl.when(pl.col('block_index').mod(2).eq(random.choice([0, 1])))
+                    .then(pl.lit('vis'))
+                    .otherwise(pl.lit('aud'))
+                    .alias('rewarded_modality')
+                )
+                .sort('trial_index')
+            )
+
+        session_trials = session_trials.to_pandas()
+
+        if include_spontaneous:
+            #spontaneous trials table
+            spont_trial_index=data_table.query(f'session_id=="{sel_session}"')['trial_index_spont'].iloc[0]
+            spont_times=data_table.query(f'session_id=="{sel_session}"')['spont_trial_times'].iloc[0]
+            spont_epoch_names=data_table.query(f'session_id=="{sel_session}"')['spont_epoch_name'].iloc[0]
+            spont_block_indices=[0]
+            spont_block=0
+            for tt in range(1,len(spont_times)):
+                if spont_epoch_names[tt]!=spont_epoch_names[tt-1]:
+                    spont_block+=1
+                elif spont_times[tt]-spont_times[tt-1]>60.0: #if gap >60s, new block
+                    spont_block+=1
+                spont_block_indices.append(spont_block)
+            spont_block_indices=np.array(spont_block_indices)
+
+            session_spont_trials=pd.DataFrame({
+                'session_id':[sel_session]*len(spont_trial_index),
+                'start_time':spont_times[:len(spont_trial_index)],
+                'block_index':spont_block_indices[:len(spont_trial_index)],
+                'epoch_names':spont_epoch_names[:len(spont_trial_index)],
+                'trial_index':spont_trial_index,
+            })
+
+        
+        for sel_structure in session_structures:
+            structure_results=get_session_structure_results(data_table, sel_session, sel_structure, sel_unit_subsample_size, sel_time_aligned_to)
+            structure_results['bin_center']=structure_results['bin_center'].round(3)
+            
+            #get task predict proba and correct it
+            predict_proba=structure_results.query(f'bin_center==({sel_time_bin})')['predict_proba'].values[0]
+            decision_function=structure_results.query(f'bin_center==({sel_time_bin})')['decision_function'].values[0]
+
+            #limit trial indices; assumes all results use the same trials
+            trial_indices=structure_results.query(f'bin_center==({sel_time_bin})')['trial_index'].values[0]
+            session_structure_trials=session_trials.query('trial_index in @trial_indices').sort_values(by='trial_index')
+
+            if len(predict_proba)!=len(session_structure_trials):
+                print(f"Skipping {sel_session}, {sel_structure} due to mismatch in number of trials between trials and predict_proba")
+                predict_proba=np.array([np.nan]*len(session_structure_trials))
+
+            temp_combined_trials=session_structure_trials.copy()
+            temp_combined_trials['predict_proba']=predict_proba
+
+            corrected_predict_proba = []
+            corrected_decision_function = []
+
+            if correction=='flip_aud':
+                corrected_predict_proba=flip_auditory_blocks(predict_proba, temp_combined_trials['block_index'], 
+                                                            temp_combined_trials['is_vis_rewarded'], 'predict_proba')
+                corrected_decision_function=flip_auditory_blocks(decision_function, temp_combined_trials['block_index'], 
+                                                            temp_combined_trials['is_vis_rewarded'], 'decision_function')
+            elif correction=='subtract_mean':
+                corrected_predict_proba=subtract_blockwise_mean(predict_proba, temp_combined_trials['block_index'])
+                corrected_decision_function=subtract_blockwise_mean(decision_function, temp_combined_trials['block_index'])
+            elif correction=='none':
+                corrected_predict_proba=predict_proba
+                corrected_decision_function=decision_function
+
+            session_structure_trials[f'{sel_structure}_predict_proba']=corrected_predict_proba
+            session_structure_trials[f'{sel_structure}_decision_function']=corrected_decision_function
+
+            session_trials=session_trials.merge(
+                session_structure_trials[['trial_index', f'{sel_structure}_predict_proba', f'{sel_structure}_decision_function']],
+                on='trial_index',
+                how='left',
+            )
+
+            if include_spontaneous:
+                #get spontaneous predict proba and correct it
+                session_structure_spont_trials=session_spont_trials.copy()
+                
+                predict_proba_spont=structure_results.query(f'bin_center==({sel_time_bin})')['predict_proba_spont'].values[0]
+                decision_function_spont=structure_results.query(f'bin_center==({sel_time_bin})')['decision_function_spont'].values[0]
+
+                if spont_correction == 'subtract_mean':
+                    corrected_predict_proba_spont=subtract_blockwise_mean(predict_proba_spont, session_structure_spont_trials['block_index'])
+                    corrected_decision_function_spont=subtract_blockwise_mean(decision_function_spont, session_structure_spont_trials['block_index'])
+                elif spont_correction == 'none':
+                    corrected_predict_proba_spont=predict_proba_spont
+                    corrected_decision_function_spont=decision_function_spont
+
+                session_structure_spont_trials[f'{sel_structure}_predict_proba']=corrected_predict_proba_spont
+                session_structure_spont_trials[f'{sel_structure}_decision_function']=corrected_decision_function_spont
+
+                session_spont_trials=session_spont_trials.merge(
+                    session_structure_spont_trials[['trial_index', f'{sel_structure}_predict_proba', f'{sel_structure}_decision_function']],
+                    on='trial_index',
+                    how='left',
+                )
+
+        # add a "behavior" column
+        # -1 for response to non-rewarded target
+        # 1 for no response to non-rewarded target
+        # 0 for other stimuli
+        session_trials['choice_predict_proba']=np.nan
+        #false alarms
+        session_trials.loc[
+            (session_trials['is_response']==True) & (session_trials['stim_name']=='vis1') & (session_trials['rewarded_modality']=='aud')|
+            (session_trials['is_response']==True) & (session_trials['stim_name']=='sound1') & (session_trials['rewarded_modality']=='vis')
+            ,'choice_predict_proba']=-1
+        #correct rejects
+        session_trials.loc[
+            (session_trials['is_response']==False) & (session_trials['stim_name']=='vis1') & (session_trials['rewarded_modality']=='aud')|
+            (session_trials['is_response']==False) & (session_trials['stim_name']=='sound1') & (session_trials['rewarded_modality']=='vis')
+            ,'choice_predict_proba']=1
+        #hits
+        session_trials.loc[
+            (session_trials['is_response']==True) & (session_trials['stim_name']=='vis1') & (session_trials['rewarded_modality']=='vis')|
+            (session_trials['is_response']==True) & (session_trials['stim_name']=='sound1') & (session_trials['rewarded_modality']=='aud')
+            ,'choice_predict_proba']=1
+        #misses
+        session_trials.loc[
+            (session_trials['is_response']==False) & (session_trials['stim_name']=='vis1') & (session_trials['rewarded_modality']=='vis')|
+            (session_trials['is_response']==False) & (session_trials['stim_name']=='sound1') & (session_trials['rewarded_modality']=='aud')
+            ,'choice_predict_proba']=-1
+
+        session_trials['choice_decision_function']=session_trials['choice_predict_proba']
+
+        if excl_instruction_trials:
+            session_trials=session_trials.query('~is_instruction').reset_index(drop=True)
+
+        for col0 in session_trials.filter(like='predict_proba').columns:
+            for col1 in session_trials.filter(like='predict_proba').columns:
+                if col0!=col1:
+                    notnanidx=~np.isnan(session_trials[col0])&~np.isnan(session_trials[col1])
+                    if sum(notnanidx)==0:
+                        r=np.nan
+                        p=np.nan
+                    else:
+                        r_task_predict_proba,p_task_predict_proba=stats.pearsonr(
+                            session_trials[col0][notnanidx], session_trials[col1][notnanidx])
+                        r_task_decision_function,p_task_decision_function=stats.pearsonr(
+                            session_trials[col0.replace('predict_proba','decision_function')][notnanidx], 
+                            session_trials[col1.replace('predict_proba','decision_function')][notnanidx])
+
+                        if include_spontaneous:
+                            if 'choice' not in col0 and 'choice' not in col1 and 'belief' not in col0 and 'belief' not in col1:
+                                r_spont_predict_proba,p_spont_predict_proba=stats.pearsonr(
+                                    session_spont_trials[col0][notnanidx], session_spont_trials[col1][notnanidx])
+                                r_spont_decision_function,p_spont_decision_function=stats.pearsonr(
+                                    session_spont_trials[col0.replace('predict_proba','decision_function')][notnanidx], 
+                                    session_spont_trials[col1.replace('predict_proba','decision_function')][notnanidx])
+                            else:
+                                r_spont_predict_proba=np.nan
+                                p_spont_predict_proba=np.nan
+                                r_spont_decision_function=np.nan
+                                p_spont_decision_function=np.nan
+
+                    # print(f"{col0} vs {col1}: r={r:.3f}, p={p:.3e}")
+                    predict_proba_corr_dict['session_id'].append(sel_session)
+                    predict_proba_corr_dict['time_bin'].append(sel_time_bin)
+                    predict_proba_corr_dict['structure_0'].append(col0.replace('_predict_proba',''))
+                    predict_proba_corr_dict['structure_1'].append(col1.replace('_predict_proba',''))
+                    predict_proba_corr_dict['r_task_predict_proba'].append(r_task_predict_proba)
+                    predict_proba_corr_dict['p_task_predict_proba'].append(p_task_predict_proba)
+                    predict_proba_corr_dict['r_task_decision_function'].append(r_task_decision_function)
+                    predict_proba_corr_dict['p_task_decision_function'].append(p_task_decision_function)
+
+                    if include_spontaneous:
+                        predict_proba_corr_dict['r_spont_predict_proba'].append(r_spont_predict_proba)
+                        predict_proba_corr_dict['p_spont_predict_proba'].append(p_spont_predict_proba)
+                        predict_proba_corr_dict['r_spont_decision_function'].append(r_spont_decision_function)
+                        predict_proba_corr_dict['p_spont_decision_function'].append(p_spont_decision_function)
+
+    predict_proba_corr_df=pd.DataFrame(predict_proba_corr_dict)
+    return predict_proba_corr_df
+
+def process_cross_temporal_decoding(
+        session_list,
+        results_path,
+        savepath):
+
+    #to save memory loop through each session individually, then save output to savepath
+
+    for sel_session in session_list:
+
+        cross_temporal_decoding_results = {
+            'session_id': [],
+            'structure': [],
+            'bin_centers': [],
+            'n_timebins': [],
+            'cross_temporal_matrix': []
+        }
+
+        results = (
+            pl.scan_parquet(results_path)
+            .filter(
+                # pl.col('structure').eq(sel_structure),
+                pl.col('time_aligned_to').eq('stim_start_time'),
+                pl.col('session_id').eq(sel_session)
+            )
+            .with_columns(
+                pl.col('bin_center').round(decimals=3),
+                pl.col('train_bin_center').round(decimals=3),
+                pl.col('test_bin_center').round(decimals=3)
+            )
+            .sort('bin_center','train_bin_center','test_bin_center')
+            .collect()
+        )
+
+        if results.shape[0] == 0:
+            print(f"No results for session: {sel_session}")
+            continue
+
+        #find how many timebins there are
+        timebins = results.filter(pl.col('is_cross_temporal') == False).select(pl.col('bin_center')).unique()
+        n_timebins = timebins.shape[0]
+
+        #loop through each structure
+        for structure in results.select(pl.col('structure')).unique()['structure']:
+            structure_results = results.filter(pl.col('structure').eq(structure))
+
+            #make a matrix to store the cross-temporal results
+            cross_temporal_matrix = np.full((n_timebins, n_timebins), np.nan)
+
+            #first get non-cross temporal decoding for each timebin, average across repeats, and add to matrix
+            non_cross_temporal_results = structure_results.filter(pl.col('is_cross_temporal') == False)
+            for i, timebin in enumerate(timebins['bin_center']):
+                mean_result = non_cross_temporal_results.filter(
+                    (pl.col('bin_center') == timebin) &
+                    (pl.col('time_aligned_to').eq('stim_start_time'))
+                ).select(pl.col('balanced_accuracy_test')).to_numpy().mean()
+                cross_temporal_matrix[i, i] = mean_result
+
+            #then get cross temporal decoding for each train-test bin combination, average across repeats, and fill in matrix
+            cross_temporal_results = structure_results.filter(pl.col('is_cross_temporal') == True)
+            for i, train_timebin in enumerate(timebins['bin_center']):
+                for j, test_timebin in enumerate(timebins['bin_center']):
+                    if i==j:
+                        continue
+                    mean_result = cross_temporal_results.filter(
+                        (pl.col('train_bin_center') == train_timebin) &
+                        (pl.col('test_bin_center') == test_timebin) &
+                        (pl.col('train_time_aligned_to').eq('stim_start_time')) &
+                        (pl.col('test_time_aligned_to').eq('stim_start_time'))
+                    ).select(pl.col('balanced_accuracy_test')).to_numpy().mean()
+                    cross_temporal_matrix[i, j] = mean_result
+            if cross_temporal_results.shape[0] > 0:
+                cross_temporal_decoding_results['session_id'].append(sel_session)
+                cross_temporal_decoding_results['structure'].append(structure)
+                cross_temporal_decoding_results['bin_centers'].append(timebins['bin_center'].to_numpy())
+                cross_temporal_decoding_results['n_timebins'].append(n_timebins)
+                cross_temporal_decoding_results['cross_temporal_matrix'].append(list(cross_temporal_matrix))
+
+        cross_temporal_decoding_results=pd.DataFrame(cross_temporal_decoding_results)
+        cross_temporal_decoding_results.to_parquet(f"{savepath}\\cross_temporal_decoding_results_{sel_session}.parquet")
+
+        print(f"Finished processing session: {sel_session}")
+
+
 def decode_context_with_linear_shift(
     session_ids: str | Iterable[str],
     params: Params,
@@ -2955,7 +3765,7 @@ def decode_context_with_linear_shift(
     if params.filter_units_by_metrics is False:
         if params.structure=="all":
             combinations_df = (
-                dr_datacube.get_lf('unit_metrics', nwb=False)
+                datacube_utils.get_lf('unit_metrics', nwb=False)
                 .drop_nulls('structure')
                 .filter(
                     pl.col('session_id').is_in(session_ids),
@@ -2974,7 +3784,7 @@ def decode_context_with_linear_shift(
             )
         else:
             combinations_df = (
-                dr_datacube.get_lf('unit_metrics', nwb=False)
+                datacube_utils.get_lf('unit_metrics', nwb=False)
                 .drop_nulls('structure')
                 .filter(
                     pl.col('session_id').is_in(session_ids),
@@ -3006,7 +3816,7 @@ def decode_context_with_linear_shift(
             metrics_table=(
                 pl.scan_parquet(metrics_table_path)
                 .join(
-                    dr_datacube.get_lf('unit_metrics', nwb=False),
+                    datacube_utils.get_lf('unit_metrics', nwb=False),
                     on='unit_id'
                     )
             )
@@ -3114,7 +3924,7 @@ def wrap_decoder_helper(
     results = []
 
     all_trials = (
-        dr_datacube.get_lf('trials', nwb=False)
+        datacube_utils.get_lf('trials', nwb=False)
         .filter(
             pl.col('session_id') == session_id,
         ).with_columns( #make new columns for is_response_or_reward and response_or_reward_time
@@ -3128,24 +3938,30 @@ def wrap_decoder_helper(
         .collect()
     )
 
-    sel_train_indices_np = (
-        dr_datacube.get_lf('trials', nwb=False)
-        .filter(
-            pl.col('session_id') == session_id,
-        ).filter(
-            params.sel_train_indices,
-        )
-        .select(pl.col('trial_index'))
+    # trial_index values (not row positions) of trials eligible for training, evaluated on the
+    # session's full trials table. Converted to a per-row mask once the decoded trials are known,
+    # since trials_filter, obs intervals, null event times and shifts all change row positions.
+    # None when every trial is eligible (the default), so no masking is done.
+    _session_trial_index = (
+        datacube_utils.get_lf('trials', nwb=False)
+        .filter(pl.col('session_id') == session_id)
+        .select('trial_index', params.sel_train_indices.alias('_is_sel_train'))
         .collect()
-        .to_numpy()
     )
+    sel_train_trial_index: np.ndarray | None = (
+        _session_trial_index.filter(pl.col('_is_sel_train'))['trial_index'].to_numpy()
+    )
+    if len(sel_train_trial_index) == len(_session_trial_index):
+        sel_train_trial_index = None
+    else:
+        logger.info(f"{session_id}: {len(sel_train_trial_index)}/{len(_session_trial_index)} trials selected for training")
 
     def _selected_unit_ids() -> pl.Series:
         """Unit ids for this session/structure/probe combination.
         When structure == 'all', every unit's structure label is replaced with 'all'
         (matching how the combinations table was built), otherwise the
         `structure == 'all'` filter would match zero units."""
-        lf = dr_datacube.get_lf('unit_metrics', nwb=False).pipe(group_structures)
+        lf = datacube_utils.get_lf('unit_metrics', nwb=False).pipe(group_structures)
         if structure == 'all':
             lf = lf.with_columns(pl.lit('all').alias('structure'))
         return (
@@ -3163,40 +3979,30 @@ def wrap_decoder_helper(
             .unique()
         )
 
+    # pseudo-trials sampled from spontaneous epochs: spike counts are computed below alongside the
+    # task spike counts (same units, window widths and baseline subtraction), and the decoders
+    # trained on task trials are applied to them
+    spont_trials: pl.DataFrame | None = None
     if params.test_on_spontaneous:
         #make random seed from the session id for consistency
         random_seed = int(session_id.replace('_','').replace('-',''))
-        spont_flag=True
         try:
-            spont_trials = pl.from_pandas(data_utils.generate_spontaneous_trials_table(session_id,distribution='DR',random_seed=random_seed))
-            interval_bin_size = params.spike_count_interval_configs[0].bin_size
-            spike_counts_spont_df = (
-                utils.get_per_trial_spike_times(
-                    intervals={
-                        'n_spikes_window': (
-                            pl.col('start_time') + 0,
-                            pl.col('start_time') + interval_bin_size,
-                        ),
-                    },
-                    trials_frame=spont_trials,
-                    as_counts=True,
-                    unit_ids=_selected_unit_ids(),
+            spont_trials = pl.from_pandas(
+                data_utils.generate_spontaneous_trials_table(
+                    session_id,
+                    distribution='DR',
+                    random_seed=random_seed,
+                    datacube_version=None, # same datacube version as task data
                 )
-                .filter(
-                    pl.col('n_spikes_window').is_not_null(),
-                    # only keep observed trials
-                )
-                .sort('trial_index', 'unit_id')
-            )
-        except:
-            logger.info(f"No spontaneous epoch for {session_id}; skipping session")
-            spont_flag=False
-            spont_data=None
+            ).sort('trial_index')
+        except ValueError as exc:
+            logger.info(f"No spontaneous epoch for {session_id}; skipping session ({exc})")
             return
-
-    else:
-        spont_flag=False
-        spont_data = None
+        if params.load_other_spikes_table:
+            logger.warning(
+                "test_on_spontaneous with load_other_spikes_table: decoders are trained on the "
+                "precomputed spike counts table but applied to raw spontaneous spike counts"
+            )
 
     if params.test_across_context:
         train_test_split_labels=[
@@ -3253,7 +4059,7 @@ def wrap_decoder_helper(
             metrics_table=(
                 pl.scan_parquet(metrics_table_path)
                 .join(
-                    dr_datacube.get_lf('unit_metrics', nwb=False),
+                    datacube_utils.get_lf('unit_metrics', nwb=False),
                     on='unit_id'
                     )
             )
@@ -3287,14 +4093,35 @@ def wrap_decoder_helper(
     # cache per-window aligned data + fold models for optional cross-temporal decoding (opt-in, memory-heavy)
     ct_cache: dict = {}
 
-    for interval_config in params.spike_count_interval_configs:
-        for start, stop in interval_config.intervals:
+    # every unit used in any repeat, in ascending unit_id order (the column order of all spike count arrays below)
+    count_unit_ids = np.array(sorted(set(resample_unit_ids.ravel().tolist())))
 
+    # optional precomputed spike counts (e.g. GLM residuals): a single window, reused for every interval
+    other_spike_counts = None
+    if params.load_other_spikes_table:
+        if params.other_spikes_table_path is None:
+            raise ValueError('other_spikes_table_path must be provided if load_other_spikes_table is True')
+        other_spike_counts = _spike_counts_df_to_array(
+            pl.scan_parquet(params.other_spikes_table_path)
+            .filter(
+                pl.col('unit_id').is_in(_selected_unit_ids()),
+                pl.col('n_spikes_window').is_not_null(),
+            )
+            .collect()
+        )
+        logger.debug(f"Got spike counts from {params.other_spikes_table_path}: {other_spike_counts[2].shape}")
+
+    for interval_config in params.spike_count_interval_configs:
+
+        if params.use_cumulative_spike_counts and params.sliding_window_size is not None:
+            logger.exception('cumulative_spike_counts and sliding_window_size are incompatible, select only one to use')
+
+        # (start, stop, start_original, stop_original) for each decoding window
+        windows = []
+        for start, stop in interval_config.intervals:
+            start_original = stop_original = None
             #option to use cumulative spike counts
             #change start to equal the start of the first interval
-            if params.use_cumulative_spike_counts and params.sliding_window_size is not None:
-                 logger.exception('cumulative_spike_counts and sliding_window_size are incompatible, select only one to use')
-
             if params.use_cumulative_spike_counts:
                 start_original=np.copy(start)
                 start=interval_config.intervals[0][0]
@@ -3305,84 +4132,68 @@ def wrap_decoder_helper(
                 start=(start_original+stop_original)/2-(params.sliding_window_size/2)
                 stop=(start_original+stop_original)/2+(params.sliding_window_size/2)
                 #start=stop-params.sliding_window_size
+            windows.append((start, stop, start_original, stop_original))
 
-
-            #option to subtract trialwise baseline, defined as 500ms before event (stimulus)
+        if other_spike_counts is None:
+            # read spike times once and count all windows for this event column together
+            count_windows = [(start, stop) for start, stop, *_ in windows]
             if params.baseline_subtraction:
-                spike_counts_df = (
-                    utils.get_per_trial_spike_times(
-                        intervals={
-                            'n_spikes_baseline': (
-                                pl.col(interval_config.event_column_name) + -0.5,
-                                pl.col(interval_config.event_column_name) + 0
-                            ),
-                            'n_spikes_window': (
-                                pl.col(interval_config.event_column_name) + start,
-                                pl.col(interval_config.event_column_name) + stop,
-                            ),
-                        },
-                        trials_frame=all_trials,
-                        as_counts=True,
-                        unit_ids=_selected_unit_ids(),
-                    )
-                    .with_columns(
-                        pl.col('n_spikes_baseline')*2*(stop-start),
-                        #get firing rate, then extrapolate spike counts to the bin size used
-                    )
-                    .with_columns(
-                        pl.col('n_spikes_window').sub(pl.col('n_spikes_baseline'))
-                    )
-                    .filter(
-                        pl.col('n_spikes_window').is_not_null(),
-                        # only keep observed trials
-                    )
-                    .sort('trial_index', 'unit_id')
-                )
+                #option to subtract trialwise baseline, defined as 500ms before event (stimulus)
+                count_windows.append((-0.5, 0))
+            window_trial_index, window_counts = _get_binned_spike_counts(
+                trials=all_trials,
+                unit_ids=count_unit_ids.tolist(),
+                event_column_name=interval_config.event_column_name,
+                windows=count_windows,
+            )
+            if params.baseline_subtraction:
+                baseline_counts = window_counts[-1].astype(np.float64)
+            logger.debug(f"Got spike counts from datacube: {window_counts.shape} (windows, trials, units)")
 
-                logger.debug(f"Got spike counts with baseline subtraction: {spike_counts_df.shape} rows")
+        if spont_trials is not None:
+            # spontaneous pseudo-trials have no task event: count from each pseudo-trial's start_time,
+            # using the same window widths (and baseline window) as the task windows
+            spont_baseline_subtraction = params.baseline_subtraction and other_spike_counts is None
+            spont_count_windows = [(0, stop - start) for start, stop, *_ in windows]
+            if spont_baseline_subtraction:
+                spont_count_windows.append((-0.5, 0))
+            spont_trial_index, spont_window_counts = _get_binned_spike_counts(
+                trials=spont_trials,
+                unit_ids=count_unit_ids.tolist(),
+                event_column_name='start_time',
+                windows=spont_count_windows,
+            )
+            if spont_baseline_subtraction:
+                spont_baseline_counts = spont_window_counts[-1].astype(np.float64)
+            # rows aligned with spontaneous spike count rows (trials not observed for all units are dropped)
+            spont_window_trials = (
+                spont_trials
+                .filter(pl.col('trial_index').is_in(spont_trial_index.tolist()))
+                .sort('trial_index')
+            )
+            assert np.array_equal(spont_window_trials['trial_index'].to_numpy(), spont_trial_index), "spontaneous spike count rows are not aligned with spontaneous trials"
+            if len(spont_trial_index) == 0:
+                logger.warning(f"No observed spontaneous trials for {session_id} {structure} {electrode_group_names}")
+            logger.debug(f"Got spontaneous spike counts from datacube: {spont_window_counts.shape} (windows, trials, units)")
 
+        for window_idx, (start, stop, start_original, stop_original) in enumerate(windows):
+
+            # (n_trials, n_units) array, trials ascending by trial_index, units ascending by unit_id
+            if other_spike_counts is not None:
+                spike_trial_index, spike_unit_ids, spike_counts = other_spike_counts
             else:
-                if params.load_other_spikes_table:
+                spike_trial_index, spike_unit_ids = window_trial_index, count_unit_ids
+                spike_counts = window_counts[window_idx]
+                if params.baseline_subtraction:
+                    #get firing rate, then extrapolate spike counts to the bin size used
+                    spike_counts = spike_counts - baseline_counts*2*(stop-start)
 
-                    if params.other_spikes_table_path is None:
-                        raise ValueError('other_spikes_table_path must be provided if load_other_spikes_table is True')
-                    
-                    unit_ids=_selected_unit_ids()
+            if spont_trials is not None:
+                spont_counts = spont_window_counts[window_idx]
+                if spont_baseline_subtraction:
+                    spont_counts = spont_counts - spont_baseline_counts*2*(stop-start)
 
-                    spike_counts_df = (
-                        pl.scan_parquet(params.other_spikes_table_path)
-                        .filter(
-                            pl.col('unit_id').is_in(unit_ids),
-                            pl.col('n_spikes_window').is_not_null(),
-                        ).sort('trial_index', 'unit_id')
-                    ).collect()
-
-                    logger.debug(f"Got spike counts from {params.other_spikes_table_path}: {spike_counts_df.shape} rows")
-
-                else:
-                    spike_counts_df = (
-                        utils.get_per_trial_spike_times(
-                            intervals={
-                                'n_spikes_window': (
-                                    pl.col(interval_config.event_column_name) + start,
-                                    pl.col(interval_config.event_column_name) + stop,
-                                ),
-                            },
-                            trials_frame=all_trials,
-                            as_counts=True,
-                            unit_ids=_selected_unit_ids(),
-                        )
-                        .filter(
-                            pl.col('n_spikes_window').is_not_null(),
-                            # only keep observed trials
-                        )
-                        .sort('trial_index', 'unit_id')
-                    )
-                    logger.debug(f"Got spike counts from datacube: {spike_counts_df.shape} rows")
-                # len == n_units x n_trials, with spike counts in a column
-                # sequence of unit_ids is used later: don't re-sort!
-
-            if len(spike_counts_df) == 0:
+            if len(spike_trial_index) == 0:
                 logger.warning(f"No spike counts found for {session_id} {structure} {electrode_group_names} in interval {start}-{stop}; skipping")
                 continue
 
@@ -3391,7 +4202,7 @@ def wrap_decoder_helper(
                     all_trials
                     .filter(
                         pl.col('session_id') == session_id,
-                        pl.col('trial_index').is_in(spike_counts_df['trial_index'].unique()),
+                        pl.col('trial_index').is_in(spike_trial_index.tolist()),
                         # obs_intervals may affect number of trials available
                     )
                     .sort('trial_index')
@@ -3402,7 +4213,7 @@ def wrap_decoder_helper(
                     all_trials
                     .filter(
                         pl.col('session_id') == session_id,
-                        pl.col('trial_index').is_in(spike_counts_df['trial_index'].unique()),
+                        pl.col('trial_index').is_in(spike_trial_index.tolist()),
                         # obs_intervals may affect number of trials available
                     )
                     .sort('trial_index')
@@ -3440,6 +4251,16 @@ def wrap_decoder_helper(
             if trials.n_unique('block_index') != params.n_blocks_expected:
                 raise NotEnoughBlocksError(f'Expecting {params.n_blocks_expected} blocks: {session_id} {structure} has {trials.n_unique("block_index")} blocks of observed ephys data')
             logger.debug(f"Got {len(trials)} trials")
+            assert np.array_equal(trials['trial_index'].to_numpy(), spike_trial_index), "spike count rows are not aligned with trials"
+
+            # per-row mask aligned with `trials` (and spike count rows)
+            if sel_train_trial_index is None:
+                sel_train_mask = None
+            else:
+                sel_train_mask = np.isin(trials['trial_index'].to_numpy(), sel_train_trial_index)
+                if not sel_train_mask.any():
+                    logger.warning(f"No selected training trials remain for {session_id} {structure} {electrode_group_names} in interval {start}-{stop}; skipping")
+                    continue
 
             label_to_decode = trials[params.label_to_decode].to_numpy().squeeze()
 
@@ -3459,30 +4280,20 @@ def wrap_decoder_helper(
                     if train_test_split_label is None:
                         train_test_split_input=None
 
-                    filtered_unit_df = spike_counts_df.filter(pl.col('unit_id').is_in(resample_unit_ids[repeat_idx]))
+                    unit_cols = np.flatnonzero(np.isin(spike_unit_ids, resample_unit_ids[repeat_idx]))
+                    spike_counts_array = spike_counts[:, unit_cols]
+                    logger.debug(f"Selected spike counts array: {spike_counts_array.shape}")
 
-                    spike_counts_array = (
-                        filtered_unit_df
-                        .select('n_spikes_window')
-                        .to_numpy()
-                        .squeeze()
-                        .reshape(filtered_unit_df.n_unique('trial_index'), filtered_unit_df.n_unique('unit_id'))
-                    )
-                    logger.debug(f"Reshaped spike counts array: {spike_counts_array.shape}")
-
-                    unit_ids = filtered_unit_df['unit_id'].unique(maintain_order=True).to_list()
+                    unit_ids = spike_unit_ids[unit_cols].tolist()
 
                     logger.debug(f"Repeat {repeat_idx}: selected {len(sel_unit_idx)} units")
 
-                    if spont_flag:
-                        filtered_spont_unit_df=spike_counts_spont_df.filter(pl.col('unit_id').is_in(resample_unit_ids[repeat_idx]))
-                        spont_data = (
-                            filtered_spont_unit_df
-                            .select('n_spikes_window')
-                            .to_numpy()
-                            .squeeze()
-                            .reshape(filtered_spont_unit_df.n_unique('trial_index'), filtered_spont_unit_df.n_unique('unit_id'))
-                        )
+                    # (n_spont_trials, n_units) array, units in the same order as spike_counts_array
+                    spont_data = None
+                    if spont_trials is not None and len(spont_trial_index):
+                        spont_unit_cols = np.flatnonzero(np.isin(count_unit_ids, resample_unit_ids[repeat_idx]))
+                        assert count_unit_ids[spont_unit_cols].tolist() == unit_ids, "spontaneous spike count columns are not aligned with task spike count columns"
+                        spont_data = spont_counts[:, spont_unit_cols]
 
                     for shift in (*shifts, None): # None will be a special case using all trials, with no shift
 
@@ -3503,10 +4314,14 @@ def wrap_decoder_helper(
                             assert last_trial_index > first_trial_index, f"{last_trial_index=}, {first_trial_index=}"
                             assert last_trial_index <= spike_counts_array.shape[0], f"{last_trial_index=}, {spike_counts_array.shape[0]=}"
                             data = spike_counts_array[first_trial_index: last_trial_index, :]
+                            # select training rows by the trial the neural data came from, so the
+                            # shifted null decoders train on the same kind of trials as shift 0
+                            train_mask = None if sel_train_mask is None else sel_train_mask[first_trial_index: last_trial_index]
                         else:
                             labels = label_to_decode
                             crossval_index=trials['block_index'].to_numpy().squeeze()
                             data = spike_counts_array[:, :]
+                            train_mask = sel_train_mask
 
                             if params.test_across_context:
                                 rng = np.random.default_rng()
@@ -3581,7 +4396,7 @@ def wrap_decoder_helper(
                             other_data=spont_data,
                             scaler=params.scaler,
                             return_fold_models=params.cross_temporal_decoding and is_all_trials,
-                            sel_train_indices=sel_train_indices_np,
+                            train_mask=train_mask,
                         )
                         result = {}
                         result['balanced_accuracy_test'] = _result['balanced_accuracy_test'].item()
@@ -3619,8 +4434,9 @@ def wrap_decoder_helper(
                             if params.label_to_decode in ["is_response", "is_target", "is_rewarded"]:
                                 result['decision_function'] = _result['decision_function'].tolist()
                                 result['decision_function_all'] = _result['decision_function_all'].tolist()
-                                result['predict_proba'] = _result['predict_proba'][:, np.where(_result['label_names'] is True)[0][0]].tolist()
-                                result['predict_proba_all_trials'] = _result['predict_proba_all_trials'][:, np.where(_result['label_names'] is True)[0][0]].tolist()
+                                true_col = np.flatnonzero(_result['label_names'] == True)[0]  # noqa: E712 (elementwise comparison)
+                                result['predict_proba'] = _result['predict_proba'][:, true_col].tolist()
+                                result['predict_proba_all_trials'] = _result['predict_proba_all_trials'][:, true_col].tolist()
                             elif params.label_to_decode=="stim_name":
                                 #if decoding only 2 stimuli
                                 if len(_result['label_names'])==2:
@@ -3656,9 +4472,9 @@ def wrap_decoder_helper(
                                     result['predict_proba_spont'] = _result['predict_proba_other'][:, np.where(_result['label_names'] == 'vis')[0][0]].tolist()
                                     result['decision_function_spont'] = _result['decision_function_other'].tolist()
                                     result['pred_label_spont'] = _result['label_names'][_result['pred_label_other']].tolist()
-                                    result['spont_trial_times'] = spont_trials['start_time'].to_list()
-                                    result['spont_epoch_name'] = spont_trials['epoch_name'].to_list()
-                                    result['spont_trial_is_rewarded'] = spont_trials['is_rewarded'].to_list()
+                                    result['spont_trial_times'] = spont_window_trials['start_time'].to_list()
+                                    result['spont_epoch_name'] = spont_window_trials['epoch_name'].to_list()
+                                    result['spont_trial_is_rewarded'] = spont_window_trials['is_rewarded'].to_list()
                                 else:
                                     result['predict_proba_spont'] = []
                                     result['decision_function_spont'] = []
@@ -3712,7 +4528,10 @@ def wrap_decoder_helper(
                                     'scaler': _result['scaler'],
                                     'test_trials': _result['test_trials'],
                                     'labels': np.asarray(_result['labels']),
-                                    'template': dict(result),
+                                    'positive_class': _positive_class(
+                                        _result['label_names'], params.label_to_decode, params.labels_as_index,
+                                    ),
+                                    'template': _cross_temporal_template(result),
                                 }
 
                         results.append(result)
@@ -3743,7 +4562,10 @@ def wrap_decoder_helper(
                     test_win = windows[test_key]
                     if test_win['array'].shape[1] != n_train_features:
                         continue
-                    fold_acc = _cross_temporal_fold_accuracy(train_win, test_win)
+                    fold_acc, ct_predict_proba, ct_decision_function = _cross_temporal_fold_accuracy(
+                        train_win, test_win,
+                        return_trial_predictions=params.save_cross_temporal_trial_predictions,
+                    )
                     if not fold_acc:
                         continue
                     row = dict(train_win['template'])
@@ -3755,14 +4577,19 @@ def wrap_decoder_helper(
                     row['balanced_accuracy_test'] = float(np.nanmean(fold_acc))
                     row['balanced_accuracy_test_all'] = [float(a) for a in fold_acc]
                     row['balanced_accuracy_train'] = None
-                    # per-trial outputs don't apply off-diagonal
-                    if params.save_cross_temporal_trial_predictions:
-                        row['predict_proba'] = [float(a) for a in test_win['predict_proba']]
-                        row['decision_function'] = [float(a) for a in test_win['decision_function']]
+                    # per-trial outputs from the diagonal don't apply off-diagonal
                     for k in list(row.keys()):
                         if k.startswith('predict_proba') or k.startswith('decision_function'):
                             row[k] = None
                     row['trial_indices'] = None
+                    if params.save_cross_temporal_trial_predictions:
+                        # cross-validated predictions of the train window's decoder on the test
+                        # window's data, in the train window's trial order (join to the diagonal
+                        # row for trial_indices); NaN where the trial is missing from the test window
+                        if ct_predict_proba is not None:
+                            row['predict_proba'] = ct_predict_proba.tolist()
+                        if ct_decision_function is not None:
+                            row['decision_function'] = ct_decision_function.tolist()
                     results.append(row)
 
     with lock or contextlib.nullcontext():
@@ -3784,6 +4611,16 @@ def wrap_decoder_helper(
                     'trial_indices': pl.List(pl.UInt16),
                     'predict_proba': pl.List(pl.Float64),
                     'coefs': pl.List(pl.Float64),
+                    # explicit dtypes for spont columns: if inferred from empty/null values they
+                    # become list[null], which crashes polars joins when loading results
+                    **({
+                        'predict_proba_spont': pl.List(pl.Float64),
+                        'decision_function_spont': pl.List(pl.Float64),
+                        'pred_label_spont': pl.List(pl.String),
+                        'spont_trial_times': pl.List(pl.Float64),
+                        'spont_epoch_name': pl.List(pl.String),
+                        'spont_trial_is_rewarded': pl.List(pl.Boolean),
+                    } if params.test_on_spontaneous else {}),
                 }
             )
             .write_parquet(

@@ -8,6 +8,8 @@ os.environ['TOKIO_WORKER_THREADS'] = '1'
 os.environ['OPENBLAS_NUM_THREADS'] = '1' 
 os.environ['RAYON_NUM_THREADS'] = '1'
 
+#temp fix for lazynwb bug
+os.environ["LAZYNWB_DISABLE_CACHE"] = "1"
 
 # stdlib imports --------------------------------------------------- #
 import json
@@ -41,7 +43,7 @@ logging.getLogger("matplotlib.font_manager").setLevel(logging.ERROR) # suppress 
 # processing function ---------------------------------------------- #
 
 # if not codeocean_utils.on_code_ocean():
-#     datacube_utils.configure(datacube_version='v0.0.289', use_scratch_dir=True)
+#     datacube_utils.configure(datacube_version='v0.0.301', use_scratch_dir=True)
 
 def main():
     t0 = time.time()
@@ -56,6 +58,9 @@ def main():
     if params.override_params_json:
         logger.info(f"Overriding parameters with {params.override_params_json}")
         params = Params(**json.loads(params.override_params_json))
+
+    if params.set_datacube_version:
+        dr_datacube.config.version = f"v{params.set_datacube_version.removeprefix('v')}"
         
     if params.test:
         params = Params(
@@ -69,7 +74,12 @@ def main():
     
     # if session_id is passed as a command line argument, we will only process that session,
     # otherwise we process all session IDs IN DATACUBE that match filtering criteria:
-    session_ids: list[str] = dr_datacube.get_session_table(with_behavior_filter=False)['session_id'].to_list()
+    session_ids: list[str] = (
+        dr_datacube.get_session_table(with_behavior_filter=False)
+        .filter(~pl.col('keywords').list.contains('issues')) # exclude sessions flagged with known issues
+        ['session_id']
+        .to_list()
+    )
     logger.info(f"Found {len(session_ids)} session_ids after filtering session table")
     
     if params.session_id is not None:
