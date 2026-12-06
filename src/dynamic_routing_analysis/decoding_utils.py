@@ -4593,6 +4593,16 @@ def wrap_decoder_helper(
                     'trial_indices': pl.List(pl.UInt16),
                     'predict_proba': pl.List(pl.Float64),
                     'coefs': pl.List(pl.Float64),
+                    # explicit dtypes for spont columns: if inferred from empty/null values they
+                    # become list[null], which crashes polars joins when loading results
+                    **({
+                        'predict_proba_spont': pl.List(pl.Float64),
+                        'decision_function_spont': pl.List(pl.Float64),
+                        'pred_label_spont': pl.List(pl.String),
+                        'spont_trial_times': pl.List(pl.Float64),
+                        'spont_epoch_name': pl.List(pl.String),
+                        'spont_trial_is_rewarded': pl.List(pl.Boolean),
+                    } if params.test_on_spontaneous else {}),
                 }
             )
             .write_parquet(
