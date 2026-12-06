@@ -3979,40 +3979,30 @@ def wrap_decoder_helper(
             .unique()
         )
 
+    # pseudo-trials sampled from spontaneous epochs: spike counts are computed below alongside the
+    # task spike counts (same units, window widths and baseline subtraction), and the decoders
+    # trained on task trials are applied to them
+    spont_trials: pl.DataFrame | None = None
     if params.test_on_spontaneous:
         #make random seed from the session id for consistency
         random_seed = int(session_id.replace('_','').replace('-',''))
-        spont_flag=True
         try:
-            spont_trials = pl.from_pandas(data_utils.generate_spontaneous_trials_table(session_id,distribution='DR',random_seed=random_seed))
-            interval_bin_size = params.spike_count_interval_configs[0].bin_size
-            spike_counts_spont_df = (
-                utils.get_per_trial_spike_times(
-                    intervals={
-                        'n_spikes_window': (
-                            pl.col('start_time') + 0,
-                            pl.col('start_time') + interval_bin_size,
-                        ),
-                    },
-                    trials_frame=spont_trials,
-                    as_counts=True,
-                    unit_ids=_selected_unit_ids(),
+            spont_trials = pl.from_pandas(
+                data_utils.generate_spontaneous_trials_table(
+                    session_id,
+                    distribution='DR',
+                    random_seed=random_seed,
+                    datacube_version=None, # same datacube version as task data
                 )
-                .filter(
-                    pl.col('n_spikes_window').is_not_null(),
-                    # only keep observed trials
-                )
-                .sort('trial_index', 'unit_id')
-            )
-        except:
-            logger.info(f"No spontaneous epoch for {session_id}; skipping session")
-            spont_flag=False
-            spont_data=None
+            ).sort('trial_index')
+        except ValueError as exc:
+            logger.info(f"No spontaneous epoch for {session_id}; skipping session ({exc})")
             return
-
-    else:
-        spont_flag=False
-        spont_data = None
+        if params.load_other_spikes_table:
+            logger.warning(
+                "test_on_spontaneous with load_other_spikes_table: decoders are trained on the "
+                "precomputed spike counts table but applied to raw spontaneous spike counts"
+            )
 
     if params.test_across_context:
         train_test_split_labels=[
@@ -4160,6 +4150,32 @@ def wrap_decoder_helper(
                 baseline_counts = window_counts[-1].astype(np.float64)
             logger.debug(f"Got spike counts from datacube: {window_counts.shape} (windows, trials, units)")
 
+        if spont_trials is not None:
+            # spontaneous pseudo-trials have no task event: count from each pseudo-trial's start_time,
+            # using the same window widths (and baseline window) as the task windows
+            spont_baseline_subtraction = params.baseline_subtraction and other_spike_counts is None
+            spont_count_windows = [(0, stop - start) for start, stop, *_ in windows]
+            if spont_baseline_subtraction:
+                spont_count_windows.append((-0.5, 0))
+            spont_trial_index, spont_window_counts = _get_binned_spike_counts(
+                trials=spont_trials,
+                unit_ids=count_unit_ids.tolist(),
+                event_column_name='start_time',
+                windows=spont_count_windows,
+            )
+            if spont_baseline_subtraction:
+                spont_baseline_counts = spont_window_counts[-1].astype(np.float64)
+            # rows aligned with spontaneous spike count rows (trials not observed for all units are dropped)
+            spont_window_trials = (
+                spont_trials
+                .filter(pl.col('trial_index').is_in(spont_trial_index.tolist()))
+                .sort('trial_index')
+            )
+            assert np.array_equal(spont_window_trials['trial_index'].to_numpy(), spont_trial_index), "spontaneous spike count rows are not aligned with spontaneous trials"
+            if len(spont_trial_index) == 0:
+                logger.warning(f"No observed spontaneous trials for {session_id} {structure} {electrode_group_names}")
+            logger.debug(f"Got spontaneous spike counts from datacube: {spont_window_counts.shape} (windows, trials, units)")
+
         for window_idx, (start, stop, start_original, stop_original) in enumerate(windows):
 
             # (n_trials, n_units) array, trials ascending by trial_index, units ascending by unit_id
@@ -4171,6 +4187,11 @@ def wrap_decoder_helper(
                 if params.baseline_subtraction:
                     #get firing rate, then extrapolate spike counts to the bin size used
                     spike_counts = spike_counts - baseline_counts*2*(stop-start)
+
+            if spont_trials is not None:
+                spont_counts = spont_window_counts[window_idx]
+                if spont_baseline_subtraction:
+                    spont_counts = spont_counts - spont_baseline_counts*2*(stop-start)
 
             if len(spike_trial_index) == 0:
                 logger.warning(f"No spike counts found for {session_id} {structure} {electrode_group_names} in interval {start}-{stop}; skipping")
@@ -4267,15 +4288,12 @@ def wrap_decoder_helper(
 
                     logger.debug(f"Repeat {repeat_idx}: selected {len(sel_unit_idx)} units")
 
-                    if spont_flag:
-                        filtered_spont_unit_df=spike_counts_spont_df.filter(pl.col('unit_id').is_in(resample_unit_ids[repeat_idx]))
-                        spont_data = (
-                            filtered_spont_unit_df
-                            .select('n_spikes_window')
-                            .to_numpy()
-                            .squeeze()
-                            .reshape(filtered_spont_unit_df.n_unique('trial_index'), filtered_spont_unit_df.n_unique('unit_id'))
-                        )
+                    # (n_spont_trials, n_units) array, units in the same order as spike_counts_array
+                    spont_data = None
+                    if spont_trials is not None and len(spont_trial_index):
+                        spont_unit_cols = np.flatnonzero(np.isin(count_unit_ids, resample_unit_ids[repeat_idx]))
+                        assert count_unit_ids[spont_unit_cols].tolist() == unit_ids, "spontaneous spike count columns are not aligned with task spike count columns"
+                        spont_data = spont_counts[:, spont_unit_cols]
 
                     for shift in (*shifts, None): # None will be a special case using all trials, with no shift
 
@@ -4454,9 +4472,9 @@ def wrap_decoder_helper(
                                     result['predict_proba_spont'] = _result['predict_proba_other'][:, np.where(_result['label_names'] == 'vis')[0][0]].tolist()
                                     result['decision_function_spont'] = _result['decision_function_other'].tolist()
                                     result['pred_label_spont'] = _result['label_names'][_result['pred_label_other']].tolist()
-                                    result['spont_trial_times'] = spont_trials['start_time'].to_list()
-                                    result['spont_epoch_name'] = spont_trials['epoch_name'].to_list()
-                                    result['spont_trial_is_rewarded'] = spont_trials['is_rewarded'].to_list()
+                                    result['spont_trial_times'] = spont_window_trials['start_time'].to_list()
+                                    result['spont_epoch_name'] = spont_window_trials['epoch_name'].to_list()
+                                    result['spont_trial_is_rewarded'] = spont_window_trials['is_rewarded'].to_list()
                                 else:
                                     result['predict_proba_spont'] = []
                                     result['decision_function_spont'] = []

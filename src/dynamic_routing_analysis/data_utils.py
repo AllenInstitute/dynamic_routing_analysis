@@ -90,9 +90,13 @@ def generate_spontaneous_trials_table(
     spont_trials['epoch_idx'] = np.concatenate(spont_trials['epoch_idx'])
     spont_trials['epoch_name'] = np.concatenate(spont_trials['epoch_name'])
     spont_trials['is_rewarded'] =  np.concatenate(spont_trials['is_rewarded'])
-    spont_trials['trial_index'] = np.arange(len(spont_trials['start_time']))
+    spont_trials['trial_index'] = np.zeros(len(spont_trials['start_time']), dtype=int) # assigned after sorting
 
-    return pd.DataFrame(spont_trials).sort_values('start_time').reset_index(drop=True)
+    # reward-aligned trials are appended after the ITI-sampled trials of each epoch, so assign
+    # trial_index after sorting: trial_index order is then chronological
+    spont_trials = pd.DataFrame(spont_trials).sort_values('start_time').reset_index(drop=True)
+    spont_trials['trial_index'] = np.arange(len(spont_trials))
+    return spont_trials
 
 
 
