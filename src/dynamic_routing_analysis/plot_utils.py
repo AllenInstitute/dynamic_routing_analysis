@@ -2178,8 +2178,8 @@ def get_structure_colormap(by_structure=True,by_group=False):
         # 'Striatum':['CP','ACB','OT','LSc','LSr','LSv','CEAm','MEA','SF','SH','SFO'],
         # 'Pallidum':['GPe','GPi','BST','MS','TRS','NDB','SI'],
         'Basal Ganglia': ['CP','ACB','OT','LSc','LSr','LSv','CEAm','MEA','SF','SH','SFO',
-                          'GPe','GPi','BST','MS','TRS','NDB','SI'],
-        'Hypothalamus':['LHA','ZI','FF','PSTN','MPO','PVH','PVHd','PH','SUM','Mml','MPN','STN','PeF'],
+                          'GPe','GPi','BST','MS','TRS','NDB','SI','GPi-SNr'],
+        'Hypothalamus':['LHA','ZI','FF','PSTN','MPO','PVH','PVHd','PH','SUM','Mml','MPN','STN','PeF','LPO'],
         # 'Midbrain - sensory':['SCs','ICd','ICe','SAG','NB','PBG','SCO'],
         # 'Midbrain - motor':[
         #     'SCm','MRN','RN','APN','MPT','NOT','OP','PAG','PPT','VTA','SNr','SNc','PPN','PRC','RR',
