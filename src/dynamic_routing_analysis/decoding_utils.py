@@ -1557,8 +1557,19 @@ def get_structure_exclusion_expr(exclude_redundant_structures=True, exclude_gene
         )
     return expr
 
-def get_consolidated_s3_path(datacube_version='301'):
-    return f"s3://aind-scratch-data/dynamic-routing/cache/nwb_components/v0.0.{datacube_version}/consolidated/"
+def get_datacube_table(name, datacube_version=None) -> pl.LazyFrame:
+    """Lazily scan a consolidated datacube table, e.g. 'trials', 'performance' or 'unit_metrics'.
+
+    By default this uses the version configured in dr_datacube (``dr_datacube.config.version``),
+    which is the latest version pinned by the installed dr_datacube package unless overridden.
+    Pass ``datacube_version`` (e.g. '301', '0.0.301' or 'v0.0.301') to pin a specific version.
+    All sessions are included (no session type or behavior filtering).
+    """
+    if datacube_version is not None:
+        datacube_version = str(datacube_version).removeprefix('v')
+        if '.' not in datacube_version:
+            datacube_version = f'0.0.{datacube_version}'
+    return datacube_utils.get_df(name, lazy=True, version=datacube_version)
 
 def load_single_session_decoder_accuracy(results_path, sel_session, combine_multi_probe_rec=True, use_linear_shift=True):
     """Load decoder accuracy results for a single session.
@@ -1850,7 +1861,7 @@ def load_session_wise_decoder_accuracy(
         results_path, session_list, session_table,
         combine_multi_probe_rec=True, keep_original_structure=False,
         exclude_redundant_structures=True, exclude_general_structures=True,
-        is_all_trials=False, use_linear_shift=True, datacube_version='301'):
+        is_all_trials=False, use_linear_shift=True, datacube_version=None):
     """Load decoder accuracy with session-level metadata.
 
     Loads decoder results for multiple sessions and enriches them with behavioral
@@ -1936,8 +1947,6 @@ def load_session_wise_decoder_accuracy(
     combine_multi_probe_expr = get_multi_probe_expr(combine_multi_probe_rec)
     structure_grouping, n_repeats = get_structure_grouping(keep_original_structure)
 
-    consolidated_s3_path=get_consolidated_s3_path(datacube_version=datacube_version)
-
     if use_linear_shift is True:
 
         #add total n units, cross-modal dprime, n good blocks?
@@ -1956,7 +1965,7 @@ def load_session_wise_decoder_accuracy(
             #get total n units
             .join(
                 other=(
-                    pl.scan_parquet(consolidated_s3_path + 'units.parquet')
+                    get_datacube_table('unit_metrics', datacube_version=datacube_version)
                     .with_columns(
                         pl.col('session_id').str.split('_').list.slice(0, 2).list.join('_'),
                     )
@@ -2030,7 +2039,7 @@ def load_session_wise_decoder_accuracy(
             #get total n units
             .join(
                 other=(
-                    pl.scan_parquet(consolidated_s3_path + 'units.parquet')
+                    get_datacube_table('unit_metrics', datacube_version=datacube_version)
                     .with_columns(
                         pl.col('session_id').str.split('_').list.slice(0, 2).list.join('_'),
                     )
@@ -2090,7 +2099,7 @@ def load_session_wise_decoder_accuracy(
 
 
 def load_single_session_decoder_confidence(results_path, sel_session, combine_multi_probe_rec=True, 
-                                           predict_proba_alias='predict_proba', datacube_version='301'):
+                                           predict_proba_alias='predict_proba', datacube_version=None):
     """Load decoder confidence (predicted probabilities) for a single session.
 
     Loads trial-by-trial decoder predictions and enriches them with trial metadata
@@ -2152,7 +2161,6 @@ def load_single_session_decoder_confidence(results_path, sel_session, combine_mu
     """
 
     #define grouping columns - maintain compatibility with older results
-    consolidated_s3_path = get_consolidated_s3_path(datacube_version=datacube_version)
     col_names=pl.scan_parquet(results_path)
 
     grouping_cols = {
@@ -2209,7 +2217,7 @@ def load_single_session_decoder_confidence(results_path, sel_session, combine_mu
         .explode(explode_cols)
         .join(
             other=(
-                pl.scan_parquet(consolidated_s3_path + 'trials.parquet')
+                get_datacube_table('trials', datacube_version=datacube_version)
                 .with_columns(
                     pl.col('session_id').str.split('_').list.slice(0, 2).list.join('_'),
                 )
@@ -2231,7 +2239,7 @@ def load_single_session_decoder_confidence(results_path, sel_session, combine_mu
 
 def load_single_session_decoder_confidence_spont_epoch(results_path, sel_session, combine_multi_probe_rec=True, 
                                                        predict_proba_alias='predict_proba_spont',
-                                                       datacube_version='301'):
+                                                       datacube_version=None):
     """Load decoder predictions for spontaneous (non-task) epochs in a single session.
 
     Applies trained decoders to spontaneous activity epochs to assess whether context
@@ -2295,7 +2303,6 @@ def load_single_session_decoder_confidence_spont_epoch(results_path, sel_session
 
     #define grouping columns - maintain compatibility with older results
     col_names=pl.scan_parquet(results_path)
-    consolidated_s3_path = get_consolidated_s3_path(datacube_version=datacube_version)
 
     if predict_proba_alias not in col_names and 'decision_function_spont' not in col_names:
         raise ValueError(f"Neither '{predict_proba_alias}' nor 'decision_function_spont' columns found in the results. Please check the results file for the expected columns.")
@@ -2351,7 +2358,7 @@ def load_single_session_decoder_confidence_spont_epoch(results_path, sel_session
         # .sort('session_id', descending=True)
         .join(
             other=(
-                pl.scan_parquet(consolidated_s3_path + 'units.parquet')
+                get_datacube_table('unit_metrics', datacube_version=datacube_version)
                 .with_columns(
                     pl.col('session_id').str.split('_').list.slice(0, 2).list.join('_'),
                 )
@@ -2384,7 +2391,7 @@ def load_single_session_decoder_confidence_spont_epoch(results_path, sel_session
 def load_session_wise_decoder_confidence(
         results_path, session_list, combine_multi_probe_rec=True,
         exclude_redundant_structures=True, exclude_general_structures=True,
-        predict_proba_alias='predict_proba', datacube_version='301',
+        predict_proba_alias='predict_proba', datacube_version=None,
         session_chunk_size=30):
     """Load decoder confidence across multiple sessions with trial-level predictions.
 
@@ -2458,7 +2465,6 @@ def load_session_wise_decoder_confidence(
     """
 
     col_names = pl.scan_parquet(results_path).collect_schema().names()
-    consolidated_s3_path = get_consolidated_s3_path(datacube_version=datacube_version)
 
     key_cols = ['session_id', 'structure', 'unit_subsample_size', 'bin_center', 'bin_size', 'time_aligned_to']
     # per-group values, identical (or averaged) across repeats: one copy per group.
@@ -2484,7 +2490,7 @@ def load_session_wise_decoder_confidence(
 
     # trials table is small - load once for all requested sessions
     trials_df = (
-        pl.scan_parquet(consolidated_s3_path + 'trials.parquet')
+        get_datacube_table('trials', datacube_version=datacube_version)
         .with_columns(
             pl.col('session_id').str.split('_').list.slice(0, 2).list.join('_'),
         )
@@ -2559,7 +2565,7 @@ def load_session_wise_decoder_confidence(
 def load_session_wise_decoder_confidence_spont_epoch(
         results_path, session_list, combine_multi_probe_rec=True,
         exclude_redundant_structures=True, exclude_general_structures=True,
-        predict_proba_alias='predict_proba_spont', datacube_version='301',
+        predict_proba_alias='predict_proba_spont', datacube_version=None,
         session_chunk_size=30):
     """Load decoder predictions for spontaneous epochs across multiple sessions.
 
@@ -2803,7 +2809,7 @@ def load_decoder_coefs(results_path, session_list, combine_multi_probe_rec=True,
 
     return decoder_coefs_df
 
-def get_average_session_structure_ccf_coords(results_session_df,all_units_table_path=None,datacube_version='301'):
+def get_average_session_structure_ccf_coords(results_session_df,all_units_table_path=None,datacube_version=None):
     """Calculate average CCF coordinates for each session-structure combination.
 
     Computes the mean Allen Institute Common Coordinate Framework (CCF) coordinates
@@ -2818,8 +2824,10 @@ def get_average_session_structure_ccf_coords(results_session_df,all_units_table_
         - structure : Brain structure name
     all_units_table_path : str, optional
         Path to consolidated units table parquet file containing CCF coordinates.
-        If None, uses default path:
-        's3://aind-scratch-data/dynamic-routing/cache/nwb_components/v0.0.301/consolidated/units.parquet'
+        If None, uses the datacube 'unit_metrics' table.
+    datacube_version : str, optional
+        Datacube version for the default units table. If None, uses the version
+        configured in dr_datacube.
 
     Returns
     -------
@@ -2853,8 +2861,6 @@ def get_average_session_structure_ccf_coords(results_session_df,all_units_table_
     >>> plt.scatter(merged['ccf_ap'], merged['mean_diff'])
     """
 
-    consolidated_s3_path=get_consolidated_s3_path(datacube_version='301')
-
     if type(results_session_df) == pd.DataFrame or type(results_session_df) == pl.DataFrame:
         if type(results_session_df) == pl.DataFrame:
             results_session_df = results_session_df.to_pandas()
@@ -2862,8 +2868,14 @@ def get_average_session_structure_ccf_coords(results_session_df,all_units_table_
         raise ValueError('results_session_df must be a pandas or polars DataFrame')
 
     if all_units_table_path is None:
-        all_units_table_path=consolidated_s3_path + 'units.parquet'
-    all_units_table=pd.read_parquet(all_units_table_path)
+        all_units_table=(
+            get_datacube_table('unit_metrics', datacube_version=datacube_version)
+            .select('session_id','structure','location','ccf_ap','ccf_dv','ccf_ml')
+            .collect()
+            .to_pandas()
+        )
+    else:
+        all_units_table=pd.read_parquet(all_units_table_path)
 
     session_structure_ccf_coords={
     'session_id':[],
@@ -2933,8 +2945,8 @@ def get_context_switch_table(predict_proba_pd, session_list, sel_unit_subsample_
     else:
         get_trials_rel_to_switch=list(trials_rel_to_switch)
 
-    all_performance=pl.scan_parquet('s3://aind-scratch-data/dynamic-routing/cache/nwb_components/v0.0.301/consolidated/performance.parquet').collect().to_pandas()
-    all_trials=pl.scan_parquet('s3://aind-scratch-data/dynamic-routing/cache/nwb_components/v0.0.301/consolidated/trials.parquet').collect().to_pandas()
+    all_performance=get_datacube_table('performance').collect().to_pandas()
+    all_trials=get_datacube_table('trials').collect().to_pandas()
 
     if sel_unit_subsample_size is None:
         #get the first unique unit_subsample_size
@@ -3304,17 +3316,21 @@ def average_predict_proba_by_structure_grouping(
     #round bin_center to 3 decimal places to avoid floating point issues
     predict_proba_pd['bin_center']=predict_proba_pd['bin_center'].round(3)
 
-    all_trials=pl.scan_parquet('s3://aind-scratch-data/dynamic-routing/cache/nwb_components/v0.0.301/consolidated/trials.parquet').collect().to_pandas()
+    all_trials=get_datacube_table('trials').collect().to_pandas()
 
     #loop through each session
     for sel_session in session_list:
         print(f'Processing session {sel_session}')
 
         session_trials=all_trials.query('session_id==@sel_session')
-        
+
         #get the table for the session
         predict_proba_pd_session=predict_proba_pd.query(f'session_id=="{sel_session}" and bin_center=={sel_bin_center}').reset_index(drop=True)
-        
+
+        if len(predict_proba_pd_session)==0:
+            print(f'no decoder results found for session {sel_session} at bin_center {sel_bin_center}; skipping')
+            continue
+
         if include_spont:
             if predict_proba_spont_pd is None:
                 print(f'No spontaneous data provided; must provide predict_proba_spont_pd if include_spont is True')
@@ -3352,7 +3368,15 @@ def average_predict_proba_by_structure_grouping(
                 predict_proba_pd_session, predict_proba_spont_pd_session, 
                 on=['session_id','structure','unit_subsample_size','bin_center','time_aligned_to'],
                 suffixes=['','_spont'])
-            
+
+            if len(predict_proba_pd_session)==0:
+                print(f'no matching task and spontaneous decoder results for session {sel_session}; skipping')
+                continue
+
+            if len(session_trials)==0:
+                print(f'no trials found for session {sel_session} in the datacube; skipping')
+                continue
+
             spont_is_pre_task=predict_proba_pd_session['spont_trial_times'].iloc[0]<session_trials['start_time'].iloc[0]
 
             predict_proba_pd_session['spont_is_pre_task']=[spont_is_pre_task]*len(predict_proba_pd_session)

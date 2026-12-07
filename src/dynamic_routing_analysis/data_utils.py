@@ -29,7 +29,7 @@ def generate_spontaneous_trials_table(
     distribution='DR',
     n_trials=1000,
     min_iti=5.5,
-    datacube_version='0.0.272',
+    datacube_version=None, # None: use the version configured in dr_datacube
     random_seed=None,
 ):
     # function to generate spontaneous trials for dynamic routing sessions
