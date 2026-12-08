@@ -3734,7 +3734,9 @@ def process_cross_temporal_decoding(
             continue
 
         #find how many timebins there are
-        timebins = results.filter(pl.col('is_cross_temporal') == False).select(pl.col('bin_center')).unique()
+        # sort: polars .unique() does not preserve order, and matrix rows/cols must be in time order
+        # (and in the same order for every session, since sessions are averaged elementwise later)
+        timebins = results.filter(pl.col('is_cross_temporal') == False).select(pl.col('bin_center')).unique().sort('bin_center')
         n_timebins = timebins.shape[0]
 
         #loop through each structure
