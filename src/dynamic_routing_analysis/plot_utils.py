@@ -2361,7 +2361,7 @@ def plot_structure_results(
     x = np.arange(len(plot_df))
 
     # Keep original dimensions
-    fig, ax = plt.subplots(1, 1, figsize=(6.8, 3.3))
+    fig, ax = plt.subplots(1, 1, figsize=(7.5, 3.3))
 
     for i, row in plot_df.iterrows():
         if row[col_to_plot+'_adj_p_val'] < 0.05:
