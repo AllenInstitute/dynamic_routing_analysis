@@ -3235,21 +3235,34 @@ def group_structures(frame: polars._typing.FrameType, keep_originals=True) -> po
         'TEa': 'context_module',
         'VISC': 'context_module',
     }
-    n_repeats = 2 if keep_originals else 1
+    def _group_labels(structure: str) -> list[str]:
+        """Every group a structure belongs to, following the grouping chain
+        (e.g. 'SCig' -> ['SCm', 'context_module']): units are annotated at the
+        sub-layer level, so a single lookup would leave SC out of context_module."""
+        labels = []
+        seen = {structure}
+        while structure in grouping and grouping[structure] not in seen:
+            structure = grouping[structure]
+            seen.add(structure)
+            labels.append(structure)
+        return labels
+
+    # one row per unit per label: the original structure (if keep_originals) plus each group
+    # it belongs to; structures not in the grouping keep a single row with their original label
+    # (labels are joined with a separator that never appears in structure names, then split)
+    sep = '|'
+    label_map = {
+        s: sep.join(([s] if keep_originals else []) + _group_labels(s))
+        for s in grouping
+    }
     frame = (
         frame
         .with_columns(
-            pl.when(pl.col('structure').is_in(grouping))
-            .then(pl.col('structure').repeat_by(n_repeats))
-            .otherwise(pl.col('structure').repeat_by(1))
+            pl.col('structure')
+            .replace_strict(label_map, default=pl.col('structure'), return_dtype=pl.String)
+            .str.split(sep)
         )
         .explode('structure')
-        .with_columns(
-            pl.when(pl.col('structure').is_in(grouping).is_first_distinct().over('unit_id'))
-            .then(pl.col('structure').replace(grouping))
-            .otherwise(pl.col('structure'))
-        )
-
     )
     return frame
 
