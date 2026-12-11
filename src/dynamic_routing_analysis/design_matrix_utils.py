@@ -40,7 +40,7 @@ def build_design_matrix(
     """
     session_id = io_utils.extract_session_id(session_id)
     if time_of_interest not in {
-        "full", "full_trial", "trial", "quiescent", "spontaneous"
+        "full", "full_trial", "trial", "quiescent", "spontaneous", "spontaneous_full"
     }:
         raise ValueError(f"Unsupported time_of_interest: {time_of_interest!r}")
     if spike_bin_width <= 0:

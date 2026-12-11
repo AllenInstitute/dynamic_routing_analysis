@@ -1,4 +1,4 @@
-"""Save trialwise baseline residuals from the movement encoding model.
+"""Save residuals from the movement encoding model.
 
 Run from the repository environment, for example::
 
@@ -115,12 +115,11 @@ def calculate_trialwise_residuals(
     *,
     fit: dict,
     pre_window: float,
+    time_of_interest: str = "full_trial",
 ) -> pd.DataFrame:
-    """Return one row per trial and one normalized residual column per unit."""
+    """Return normalized residuals per trial baseline or spontaneous time bin."""
     if pre_window <= 0:
         raise ValueError("pre_window must be positive")
-    if "stim_start_time" not in trials or "rewarded_modality" not in trials:
-        raise ValueError("Trials must contain stim_start_time and rewarded_modality")
 
     bin_centers = np.asarray(fit["bin_centers"], dtype=float)
     feature_mat = np.asarray(design_matrix.data, dtype=float)
@@ -130,20 +129,28 @@ def calculate_trialwise_residuals(
     timebins = fit["timebins"]
     spike_bin_width = fit["spike_bin_width"]
 
-    stim_times = trials["stim_start_time"].to_numpy(dtype=float)
-    baseline_bins = [
-        (bin_centers >= stim_time - pre_window) & (bin_centers < stim_time)
-        for stim_time in stim_times
-    ]
-    residual_means = pd.DataFrame(index=pd.RangeIndex(len(trials), name="index"))
-    residual_means["context"] = pd.NA
-    for trial_no, mask in enumerate(baseline_bins):
-        if not mask.any():
-            print(f"skipping trial {trial_no} with no residuals")
-            continue
-        residual_means.loc[trial_no, "context"] = trials.iloc[trial_no][
-            "rewarded_modality"
+    spontaneous = time_of_interest == "spontaneous_full"
+    if spontaneous:
+        residual_means = pd.DataFrame(index=pd.RangeIndex(len(bin_centers), name="index"))
+        residual_means["bin_center"] = bin_centers
+        residual_means["epoch"] = fit["epoch_trace"]
+    else:
+        if "stim_start_time" not in trials or "rewarded_modality" not in trials:
+            raise ValueError("Trials must contain stim_start_time and rewarded_modality")
+        stim_times = trials["stim_start_time"].to_numpy(dtype=float)
+        baseline_bins = [
+            (bin_centers >= stim_time - pre_window) & (bin_centers < stim_time)
+            for stim_time in stim_times
         ]
+        residual_means = pd.DataFrame(index=pd.RangeIndex(len(trials), name="index"))
+        residual_means["context"] = pd.NA
+        for trial_no, mask in enumerate(baseline_bins):
+            if not mask.any():
+                print(f"skipping trial {trial_no} with no residuals")
+                continue
+            residual_means.loc[trial_no, "context"] = trials.iloc[trial_no][
+                "rewarded_modality"
+            ]
     residual_columns: dict[str, np.ndarray] = {}
 
     unit_spikes = {}
@@ -178,14 +185,13 @@ def calculate_trialwise_residuals(
         spike_rate_std = np.std(spike_rate)
         if spike_rate_std == 0 or not np.isfinite(spike_rate_std):
             print(f"Unit {unit_id} has zero or invalid spike-rate variance; saving NaN residuals")
-            residual_columns[unit_id] = np.full(len(trials), np.nan)
+            residual_columns[unit_id] = np.full(len(residual_means), np.nan)
             continue
         residuals = (spike_rate - fullmodel_rate) / spike_rate_std
-        residual_columns[unit_id] = np.array(
-            [
-                np.mean(residuals[mask]) if mask.any() else np.nan
-                for mask in baseline_bins
-            ]
+        residual_columns[unit_id] = (
+            residuals if spontaneous else np.array(
+                [np.mean(residuals[mask]) if mask.any() else np.nan for mask in baseline_bins]
+            )
         )
 
     if residual_columns:
@@ -209,12 +215,9 @@ def process_session(
     run_id: str,
     pre_window: float,
 ) -> str:
-    if "spontaneous_full" in result_prefix:
-        raise ValueError(
-            "This run was fit only on spontaneous epochs. Trialwise pre-stimulus "
-            "residuals require weights from a run that includes trials, such as "
-            "a full_trial run."
-        )
+    time_of_interest = (
+        "spontaneous_full" if "spontaneous_full" in result_prefix else "full_trial"
+    )
     weights = get_fullmodel_weights(unit_ids, result_prefix, run_id)
     missing_weights = set(unit_ids) - set(weights["unit_id"].to_list())
     if missing_weights:
@@ -223,7 +226,7 @@ def process_session(
     # Match the movement model's feature settings and the notebook's data source.
     design_matrix = build_design_matrix(
         session_id,
-        time_of_interest="full_trial",
+        time_of_interest=time_of_interest,
         input_variables=["movements"],
         orthogonalize_against=None,
         spike_bin_width=0.1,
@@ -238,7 +241,7 @@ def process_session(
     params = encoding_utils.Params.model_construct(
         result_prefix=result_prefix,
         run_id=run_id,
-        time_of_interest="full_trial",
+        time_of_interest=time_of_interest,
         spike_bin_width=0.1,
     )
     fit = io_utils.establish_timebins(params.model_dump(), {}, behavior_info)
@@ -250,6 +253,7 @@ def process_session(
         behavior_info["trials"],
         fit=fit,
         pre_window=pre_window,
+        time_of_interest=time_of_interest,
     )
     residual_means_reset = residual_means.reset_index()
     residual_means_reset.columns = [str(col) for col in residual_means_reset.columns]
