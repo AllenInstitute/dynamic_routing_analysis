@@ -16,16 +16,12 @@ import numpy as np
 import pandas as pd
 import polars as pl
 
-from dynamic_routing_analysis import encoding_utils, io_utils
+from dynamic_routing_analysis import datacube_utils, encoding_utils, io_utils
 from dynamic_routing_analysis.design_matrix_utils import build_design_matrix
 
 SCORES_PATH = "s3://aind-scratch-data/dynamic-routing/encoding/scores"
 RESULTS_PATH = "s3://aind-scratch-data/dynamic-routing/encoding/results"
 RESIDUALS_PATH = "s3://aind-scratch-data/dynamic-routing/glm_residuals"
-UNITS_PATH = (
-    "s3://aind-scratch-data/dynamic-routing/cache/nwb_components/"
-    "v0.0.289/consolidated/units.parquet"
-)
 READ_OPTIONS = {"skip_signature": "true"}
 
 
@@ -33,17 +29,24 @@ def get_units_to_process(
     result_prefix: str, run_id: str, session_id: str | None = None
 ) -> pl.DataFrame:
     """Select units passing the requested GLM score and unit quality filters."""
+    scores_path = f"{SCORES_PATH}/{result_prefix}_{run_id}.parquet"
     scores = (
         pl.scan_parquet(
-            f"{SCORES_PATH}/{result_prefix}_{run_id}.parquet",
+            scores_path,
             storage_options=READ_OPTIONS,
         )
         .filter(pl.col("project").cast(pl.Utf8).str.to_lowercase() != "templeton")
     )
     if session_id is not None:
         scores = scores.filter(pl.col("session_id") == session_id)
+    try:
+        scores = scores.collect().lazy()
+    except OSError as exc:
+        if "404 Not Found" in str(exc):
+            raise FileNotFoundError(f"Encoding scores file does not exist: {scores_path}") from exc
+        raise
 
-    unit_metrics = pl.scan_parquet(UNITS_PATH, storage_options=READ_OPTIONS).select(
+    unit_metrics = datacube_utils.get_lf("unit_metrics", nwb=False).select(
         "unit_id", "activity_drift", "isi_violations_ratio",
         "presence_ratio", "amplitude_cutoff", "decoder_label",
     )
@@ -206,6 +209,12 @@ def process_session(
     run_id: str,
     pre_window: float,
 ) -> str:
+    if "spontaneous_full" in result_prefix:
+        raise ValueError(
+            "This run was fit only on spontaneous epochs. Trialwise pre-stimulus "
+            "residuals require weights from a run that includes trials, such as "
+            "a full_trial run."
+        )
     weights = get_fullmodel_weights(unit_ids, result_prefix, run_id)
     missing_weights = set(unit_ids) - set(weights["unit_id"].to_list())
     if missing_weights:
@@ -262,7 +271,7 @@ def process_session(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--result-prefix", default="v289_movementfeatures_fulltrial")
+    parser.add_argument("--result-prefix", default="v305_movementfeatures_fulltrial")
     parser.add_argument("--run-id", default="1")
     parser.add_argument("--session-id", help="Process one session; default is all eligible sessions")
     parser.add_argument("--pre-window", type=float, default=0.5, help="Baseline seconds before stimulus")
